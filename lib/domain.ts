@@ -13,6 +13,10 @@ export const roomLabel=(room:Room)=>room===1?'A반':'B반';
 export function schoolDate(date:string,long=false){
   const [,m,d]=date.split('-').map(Number);return long?`${m}월 ${d}일`:`${m}/${d}`;
 }
+export function schoolServiceFor(state:SchoolState,studentId:string,date:string){
+  if(!state.days.some(day=>day.date===date))return undefined;
+  return state.schoolService?.find(plan=>plan.studentId===studentId&&plan.startDate<=date&&date<=plan.endDate);
+}
 export function defaultSchoolDate(days:SchoolDay[],now=new Date()):string{
   const parts=new Intl.DateTimeFormat('en',{timeZone:'Asia/Seoul',year:'numeric',month:'2-digit',day:'2-digit'}).formatToParts(now);
   const part=(type:string)=>parts.find(p=>p.type===type)!.value;

@@ -9,9 +9,10 @@ export interface Teacher {id:string;name:string;minDuties:number;maxDuties:numbe
 export interface Assignment {id:string;date:string;room:Room;period:number;teacherId:string;extra?:boolean}
 export interface BlockedLesson {teacherId:string;weekday:string;period:number;grade:number;classNo:number;subject:string;sourceCell:string}
 export interface AttendanceRecord {studentId:string;date:string;period:number;room?:Room;status:AttendanceStatus;note:string;updatedAt:string;updatedBy:string}
+export interface SchoolServicePlan {studentId:string;startDate:string;endDate:string}
 export interface SchoolState {
   schemaVersion:number;students:Student[];days:SchoolDay[];participants:Participant[];teachers:Teacher[];
-  assignments:Assignment[];blocked:BlockedLesson[];attendance:Record<string,AttendanceRecord>;additionalParticipants?:AdditionalParticipant[];
+  assignments:Assignment[];blocked:BlockedLesson[];attendance:Record<string,AttendanceRecord>;additionalParticipants?:AdditionalParticipant[];schoolService?:SchoolServicePlan[];
   settings:{roomNames:Record<Room,string>;leaveStartPeriod:number;leaveStartTime:string;excludedTeachers:string[];sourceVersion:string;weeklyTimetableRepeats:boolean;wednesday56NoRegularLessons:boolean};
 }
 export interface HistoryEntry {id:string;revision:number;kind:string;actor:string;summary:string;created_at:string}

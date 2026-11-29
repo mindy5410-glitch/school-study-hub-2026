@@ -196,3 +196,22 @@ const undoneSave=applyMutation(undoSnapshot,undoBody,'검증');assert.equal(doma
 assert.throws(()=>applyMutation(undoSnapshot,{...undoBody,undoRevision:59},'검증'),e=>e.status===409);
 assert.throws(()=>applyMutation({...undoSnapshot,attendanceUndo:{}},undoBody,'검증'),e=>e.status===409);
 console.log(JSON.stringify({checks:'passed',scope:['Korean date defaults and operating-day bounds','lesson exclusion','simultaneous duty','swap','departure boundary','attendance defaults','confirmation scope','persistent undo and anchor order','saved exceptions and notes','stale revision','added duty coverage and combined quotas','later roster editing and cancellation','historical attendance preservation and room locks','multi-day atomic validation and undo','day/period/roster/note validation'],fixture:'synthetic only'}));
+
+const serviceFixture=makeFixture(domain);
+serviceFixture.schoolService=[{studentId:'1-1',startDate:'2026-11-30',endDate:'2026-12-02'},{studentId:'3-1',startDate:'2026-12-03',endDate:'2026-12-04'}];
+assert.ok(domain.schoolServiceFor(serviceFixture,'1-1','2026-11-30'));
+assert.ok(domain.schoolServiceFor(serviceFixture,'1-1','2026-12-02'));
+assert.equal(domain.schoolServiceFor(serviceFixture,'1-1','2026-12-03'),undefined);
+assert.equal(domain.schoolServiceFor(serviceFixture,'3-1','2026-12-02'),undefined);
+assert.equal(domain.schoolServiceFor({...serviceFixture,schoolService:[{studentId:'1-1',startDate:'2026-11-30',endDate:'2026-12-10'}]},'1-1','2026-12-05'),undefined);
+assert.equal(domain.schoolServiceFor({...serviceFixture,schoolService:undefined},'1-1',date),undefined);
+const serviceBefore=structuredClone(serviceFixture),serviceDefaults=attendanceForm.attendanceChanges(serviceFixture,date,1,1);
+assert.deepEqual(attendanceForm.schoolServiceAbsences(serviceFixture,date,serviceDefaults).map(s=>s.id),['1-1']);
+assert.equal(domain.getRecord(serviceFixture,'1-1',date,1),undefined,'A service plan must not become attendance');
+assert.equal(attendanceForm.schoolServiceAbsences(serviceFixture,date,[{studentId:'1-1',status:'present',note:''}]).length,0);
+assert.equal(attendanceForm.schoolServiceAbsences(serviceFixture,date,[{studentId:'1-1',status:null,note:''}]).length,0);
+assert.equal(attendanceForm.schoolServiceAbsences(serviceFixture,'2026-12-03',[{studentId:'1-1',status:'absent',note:''}]).length,0);
+assert.deepEqual(serviceFixture,serviceBefore,'Service hints must not rewrite plans or facts');
+const serviceRoundTrip=cloud.stateWithSchedule(cloud.buildCloudConfig(serviceFixture,'test',null),cloud.cloudSchedule(serviceFixture,'test',null));
+assert.deepEqual(serviceRoundTrip.schoolService,serviceFixture.schoolService);
+console.log(JSON.stringify({schoolService:'passed',checks:['inclusive date boundaries','non-operating dates','legacy data','pending absence safeguard','no automatic attendance','private plan round trip']}));
