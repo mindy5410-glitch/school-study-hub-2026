@@ -1,9 +1,9 @@
 'use client';
-import {useMemo,useState} from 'react';
+import {useMemo} from 'react';
 import {Save,Loader2,Search,UserPlus,RotateCcw,CalendarDays,Undo2} from 'lucide-react';
 import type {Room,Snapshot} from '../../lib/types';
 import {dayParticipants,expectedStatus,getRecord,periodKey,roomRoster,roomLabel,sameAttendance,schoolDate,schoolServiceFor} from '../../lib/domain';
-import {attendanceInput,attendanceChanges,attendanceResetChanges,schoolServiceAbsences,type AttendanceValue,type AttendanceDrafts} from '../../lib/attendance-form';
+import {attendanceInput,attendanceChanges,attendanceResetChanges,type AttendanceValue,type AttendanceDrafts} from '../../lib/attendance-form';
 import {DatePicker,EmptyState,StatusBadge} from './ui';
 import {SchoolServiceNotice} from './school-service-notice';
 
@@ -13,10 +13,6 @@ export function AttendanceView({snapshot,date,room,period,onDate,onRoom,onPeriod
   const all=useMemo(()=>roomRoster(state,date,room,period),[state,date,room,period]);
   const roster=all.filter(s=>`${s.classNo}반 ${s.number}번 ${s.name} ${s.originalName}`.toLowerCase().includes(search.toLowerCase()));
   const changes=attendanceChanges(state,date,room,period,drafts),edited=Object.keys(drafts).length>0;
-  const [serviceAcknowledgement,setServiceAcknowledgement]=useState('');
-  const serviceAbsences=schoolServiceAbsences(state,date,changes);
-  const serviceKey=`${snapshot.revision}|${date}|${room}|${period}|${serviceAbsences.map(s=>s.id).sort().join(',')}`;
-  const serviceConfirmed=serviceAbsences.length===0||serviceAcknowledgement===serviceKey;
   const savedCount=attendanceResetChanges(state,date,room,period).length;
   const current=(id:string)=>drafts[id]??attendanceInput(state,id,date,period);
   const present=all.filter(s=>current(s.id).status==='present').length,absent=all.length-present;
@@ -36,6 +32,6 @@ export function AttendanceView({snapshot,date,room,period,onDate,onRoom,onPeriod
         return <tr key={s.id} className={dirty?'draft-row':''}><td><span className="class-pill">{s.classNo}반</span></td><td>{s.number}</td><th scope="row" className="student-name" title={s.originalName}><span>{s.name}</span><small className="mobile-student-origin">{s.classNo}반 {s.number}번</small>{additional&&<small className="added-label">추가</small>}{historical&&<small className="added-label cancelled-label">일정 취소</small>}<SchoolServiceNotice plan={service} id={`attendance-service-${s.id}`}/></th><td><button type="button" role="switch" className={`attendance-switch ${v.status==='present'?'is-present':'is-absent'}`} aria-label={`${s.name} 출석 상태`} aria-describedby={service?`attendance-service-${s.id}`:undefined} aria-checked={v.status==='present'} disabled={saving} onClick={()=>update(s.id,{status:v.status==='present'?'absent':'present'})}><span className="attendance-switch-track" aria-hidden="true"><span className="attendance-switch-thumb"/></span><span aria-hidden="true">{v.status==='present'?'출석':'결석'}</span></button><small className={`record-save-state ${dirty||!r?'pending':''}`}>{dirty?'변경 중':r?'저장됨':'미저장'}</small></td><td><StatusBadge status={planned} planned/></td><td><input className="note-input" aria-label={`${s.name} 출석 메모`} maxLength={300} value={v.note} disabled={!v.status||saving} placeholder={v.status?'메모 추가':'상태 선택 후 메모'} title={r?`${r.updatedBy} · ${r.updatedAt}`:undefined} onChange={e=>update(s.id,{note:e.target.value})}/></td></tr>;
       })}</tbody></table></div>}
     </section>
-    {changes.length>0&&<div className="save-bar"><div><strong>{changes.length}명 저장 예정 · 출석 {present}명 / 결석 {absent}명</strong><span>{schoolDate(date)} {roomLabel(room)} · {period}교시</span>{serviceAbsences.length>0&&<label className="service-absence-guard" title={serviceAbsences.map(s=>s.name).join(", ")}><input type="checkbox" checked={serviceConfirmed} disabled={saving} onChange={e=>setServiceAcknowledgement(e.target.checked?serviceKey:"")}/><span><strong>교내봉사 {serviceAbsences.length}명도 미등교 확인</strong><small>담당 교사에게 등교 여부를 확인한 뒤 체크</small></span></label>}</div><div>{edited&&<button className="button secondary" disabled={saving} onClick={()=>onDrafts({})}>변경 취소</button>}<button className="button primary" disabled={saving||!serviceConfirmed} onClick={()=>{if(serviceConfirmed)onSave();}}>{saving?<Loader2 size={17} className="spin"/>:<Save size={17}/>}출석 기록 저장</button></div></div>}
+    {changes.length>0&&<div className="save-bar"><div><strong>{changes.length}명 저장 예정 · 출석 {present}명 / 결석 {absent}명</strong><span>{schoolDate(date)} {roomLabel(room)} · {period}교시</span></div><div>{edited&&<button className="button secondary" disabled={saving} onClick={()=>onDrafts({})}>변경 취소</button>}<button className="button primary" disabled={saving} onClick={onSave}>{saving?<Loader2 size={17} className="spin"/>:<Save size={17}/>}출석 기록 저장</button></div></div>}
   </>;
 }

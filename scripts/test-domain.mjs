@@ -205,13 +205,12 @@ assert.equal(domain.schoolServiceFor(serviceFixture,'1-1','2026-12-03'),undefine
 assert.equal(domain.schoolServiceFor(serviceFixture,'3-1','2026-12-02'),undefined);
 assert.equal(domain.schoolServiceFor({...serviceFixture,schoolService:[{studentId:'1-1',startDate:'2026-11-30',endDate:'2026-12-10'}]},'1-1','2026-12-05'),undefined);
 assert.equal(domain.schoolServiceFor({...serviceFixture,schoolService:undefined},'1-1',date),undefined);
-const serviceBefore=structuredClone(serviceFixture),serviceDefaults=attendanceForm.attendanceChanges(serviceFixture,date,1,1);
-assert.deepEqual(attendanceForm.schoolServiceAbsences(serviceFixture,date,serviceDefaults).map(s=>s.id),['1-1']);
+const serviceBefore=structuredClone(serviceFixture),ordinaryFixture=structuredClone(serviceFixture);
+delete ordinaryFixture.schoolService;
+assert.deepEqual(attendanceForm.attendanceChanges(serviceFixture,date,1,1),attendanceForm.attendanceChanges(ordinaryFixture,date,1,1),'The service badge must not alter attendance saves');
+for(const day of ['2026-11-30','2026-12-01'])for(const pupil of ['1-1','1-2'])for(const period of [1,5])assert.equal(domain.expectedStatus(serviceFixture,pupil,day,period),domain.expectedStatus(ordinaryFixture,pupil,day,period),'The service badge must not mask a field-trip or attendance plan');
 assert.equal(domain.getRecord(serviceFixture,'1-1',date,1),undefined,'A service plan must not become attendance');
-assert.equal(attendanceForm.schoolServiceAbsences(serviceFixture,date,[{studentId:'1-1',status:'present',note:''}]).length,0);
-assert.equal(attendanceForm.schoolServiceAbsences(serviceFixture,date,[{studentId:'1-1',status:null,note:''}]).length,0);
-assert.equal(attendanceForm.schoolServiceAbsences(serviceFixture,'2026-12-03',[{studentId:'1-1',status:'absent',note:''}]).length,0);
 assert.deepEqual(serviceFixture,serviceBefore,'Service hints must not rewrite plans or facts');
 const serviceRoundTrip=cloud.stateWithSchedule(cloud.buildCloudConfig(serviceFixture,'test',null),cloud.cloudSchedule(serviceFixture,'test',null));
 assert.deepEqual(serviceRoundTrip.schoolService,serviceFixture.schoolService);
-console.log(JSON.stringify({schoolService:'passed',checks:['inclusive date boundaries','non-operating dates','legacy data','pending absence safeguard','no automatic attendance','private plan round trip']}));
+console.log(JSON.stringify({schoolService:'passed',checks:['inclusive date boundaries','non-operating dates','legacy data','unmodified plans and attendance saves','no automatic attendance','private plan round trip']}));

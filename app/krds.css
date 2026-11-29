@@ -462,19 +462,14 @@ tbody tr:hover{background:#f1f5fc}
 .school-service-note{display:flex;flex-direction:column;align-items:flex-start;gap:3px;max-width:100%;margin-top:7px;white-space:normal;overflow-wrap:anywhere}
 .school-service-badge{display:inline-block;max-width:100%;padding:3px 7px;border:1px solid #ebcd89;border-radius:5px;background:#fff5db;color:#78500c;font-size:13px;line-height:1.4;font-weight:700;white-space:normal}
 .school-service-note small{font-size:12px;line-height:1.4;color:#78500c;font-weight:400}
-.school-service-location,.mini-status.service-check{color:#78500c;background:#fff5db;border:1px solid #ebcd89}
-.school-service-location{display:inline-block;border-radius:5px;padding:4px 7px;font-size:13px;white-space:normal}
-.service-absence-guard{display:flex;align-items:center;gap:9px;max-width:100%;margin-top:7px;padding-top:7px;border-top:1px solid #d9c18b;cursor:pointer;white-space:normal}
-.service-absence-guard input{flex:0 0 20px;width:20px;height:20px;accent-color:#77510b}
-.service-absence-guard>span{display:block;min-width:0;white-space:normal;overflow-wrap:anywhere}
-.save-bar .service-absence-guard strong{display:block;color:#78500c;font-size:14px;line-height:1.4}
-.service-absence-guard small{display:block;color:#624611;font-size:12px;line-height:1.5}
+.original-table thead th:nth-child(3){width:150px}
+.original-table .student-name{white-space:nowrap}
+.original-table .school-service-note.is-compact{display:inline-flex;flex-direction:row;vertical-align:middle;margin:0 0 0 6px;white-space:nowrap;overflow-wrap:normal}
+.original-table .school-service-note.is-compact .school-service-badge{font-size:11px;line-height:1.4;padding:2px 4px;white-space:nowrap}
 @media(max-width:760px){
   .attendance-table .check-column,.attendance-table tbody td:nth-child(4){position:sticky;left:112px;z-index:2;background:#fff;border-right:1px solid var(--line)}
   .attendance-table .check-column{z-index:6;background:#eef2f6}
   .attendance-table .draft-row td:nth-child(4){background:#fff9e8}
   .attendance-table .school-service-note{width:100%;min-width:0}
   .attendance-table .school-service-badge{font-size:13px;padding:3px 6px}
-  .save-bar .service-absence-guard{min-height:42px;margin-top:5px;padding-top:5px}
-  .save-bar .service-absence-guard strong{font-size:13px}
 }
