@@ -22,3 +22,4 @@ export interface HistoryEntry {id:string;revision:number;kind:string;actor:strin
 export interface AttendanceUndo {revision:number;changes:AttendanceChange[]}
 export interface Snapshot {state:SchoolState;revision:number;updatedAt:string;history:HistoryEntry[];attendanceUndo?:Record<string,AttendanceUndo>;attendanceLocks?:Record<string,Room>;attendanceRecordRooms?:Record<string,Room>}
 export interface AttendanceChange {studentId:string;status:AttendanceStatus|null;note:string}
+export interface DayAttendanceChange extends AttendanceChange {period:number;room:AttendanceRoom;status:'present'}

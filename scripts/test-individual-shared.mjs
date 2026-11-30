@@ -6,7 +6,7 @@ import path from 'node:path';
 import {pathToFileURL} from 'node:url';
 import ts from 'typescript';
 import {initializeTestEnvironment} from '@firebase/rules-unit-testing';
-import {doc,getDoc,writeBatch,serverTimestamp,setLogLevel} from 'firebase/firestore';
+import {doc,getDoc,setDoc,writeBatch,serverTimestamp,Timestamp,setLogLevel} from 'firebase/firestore';
 import {makeFixture} from './synthetic-fixture.mjs';
 
 const out=path.resolve('.sites-runtime/test-individual-compiled/lib');await fs.mkdir(out,{recursive:true});
@@ -102,6 +102,45 @@ try{
     const bodies=[{...cell(unused[0],0,2,'present'),baseRevision:s.revision},{...cell(unused[0],0,2,'absent'),baseRevision:s.revision}];
     const responses=await Promise.all([first,second].map((c,i)=>c.request('/api/mutate',{method:'POST',body:JSON.stringify(bodies[i])})));assert.deepEqual(responses.map(r=>r.status).sort(),[200,409]);
     await Promise.all([waitRevision(first,s.revision+1),waitRevision(second,s.revision+1)]);assert.deepEqual(first.snapshot().state.attendance,second.snapshot().state.attendance);
+  });
+  await ok('one transition day request marks all six periods present without changing trip plans or notes',async()=>{
+    const before=await snapshot(first),target=planned[0],others=Object.fromEntries(Object.entries(before.state.attendance).filter(([,r])=>r.studentId!==target));
+    const s=await sync(await post(second,{kind:'day-attendance',date,studentId:target}));assert.equal(s.revision,before.revision+1);
+    const head=await read('school/live'),log=await read('history/'+head.lastLog);assert.equal(log.kind,'day-attendance');assert.equal(log.periods,6);assert.equal(log.period,1);assert.deepEqual(log.rooms,Object.fromEntries(Array.from({length:6},(_,i)=>[String(i+1),0])));
+    for(const c of clients){const n=c.snapshot().state;assert.deepEqual(n.transitionParticipants,oldPlans);assert.deepEqual(Object.fromEntries(Object.entries(n.attendance).filter(([,r])=>r.studentId!==target)),others);for(let p=1;p<=6;p++){const record=domain.getRecord(n,target,date,p);assert.equal(record.status,'present');assert.equal(record.room,0)}assert.equal(domain.getRecord(n,target,date,5).note,'synthetic transition attendance')}
+    for(let p=1;p<=6;p++){const raw=await read(`attendance/${date}|${target}|${p}`),marker=await read(`attendancePeriods/${date}|0|${p}`);assert.equal(raw.revision,s.revision);assert.equal(marker.revision,s.revision);assert.equal(marker.count,1);assert.equal(marker.firstStudentId,target)}
+  });
+  await ok('one seven-period additional A/B day request preserves exact migrated note bytes and rehomes0',async()=>{
+    const target=unused[4],day='2026-12-01',before=await snapshot(first),exactNote='  exact day note\n\t ';
+    await env.withSecurityRulesDisabled(async context=>{await setDoc(doc(context.firestore(),`attendance/${day}|${target}|4`),{studentId:target,date:day,room:0,period:4,status:'late',note:exactNote,previousStatus:'absent',previousNote:'',revision:before.revision,updatedAt:Timestamp.fromMillis(1),updatedBy:'owner-test',actorName:'관리자'})});
+    await sync(await post(second,{kind:'roster',action:'add',date:day,room:2,studentId:target,startPeriod:1,endPeriod:7}));
+    const s=await sync(await post(first,{kind:'day-attendance',date:day,studentId:target}));
+    for(let p=1;p<=7;p++){const raw=await read(`attendance/${day}|${target}|${p}`),marker=await read(`attendancePeriods/${day}|2|${p}`);assert.equal(raw.room,2);assert.equal(raw.status,'present');assert.equal(raw.revision,s.revision);assert.equal(marker.revision,s.revision);assert.equal(marker.count,1)}
+    const prior=await read(`attendance/${day}|${target}|4`);assert.equal(prior.note,exactNote);assert.equal(prior.previousNote,exactNote);assert.equal(prior.previousStatus,'late');
+    for(const c of clients){const n=c.snapshot().state;for(let p=1;p<=7;p++){assert.ok(domain.roomRoster(n,day,2,p).some(s=>s.id===target));assert.equal(domain.getRecord(n,target,day,p).status,'present')}}
+  });
+  await ok('one mixed historical A/B and original0 day request keeps each room and every note',async()=>{
+    const before=await snapshot(first),notes=Object.fromEntries(Array.from({length:6},(_,i)=>[String(i+1),domain.getRecord(before.state,plain,date,i+1)?.note??'']));
+    const s=await sync(await post(second,{kind:'day-attendance',date,studentId:plain})),expected={1:2,2:0,3:2,4:0,5:0,6:0};
+    for(let p=1;p<=6;p++){const raw=await read(`attendance/${date}|${plain}|${p}`);assert.equal(raw.room,expected[p]);assert.equal(raw.status,'present');assert.equal(raw.note,notes[p]);assert.equal(raw.revision,s.revision)}
+    for(const c of clients){const n=c.snapshot().state;assert.ok(domain.roomRoster(n,date,2,1).some(s=>s.id===plain));assert.ok(!domain.roomRoster(n,date,2,2).some(s=>s.id===plain));assert.ok(!domain.roomRoster(n,date,2,4).some(s=>s.id===plain))}
+  });
+  await ok('an A/B period undo after whole-day save restores only that period',async()=>{
+    const before=await snapshot(second),scope=domain.periodKey(date,2,3),undo=before.attendanceUndo[scope];assert.ok(undo);
+    await sync(await post(first,{kind:'attendance-undo',date,room:2,period:3,undoRevision:undo.revision}));
+    for(const c of clients){const n=c.snapshot().state;assert.equal(domain.getRecord(n,plain,date,3).status,'absent');for(const p of [1,2,4,5,6])assert.equal(domain.getRecord(n,plain,date,p).status,'present')}
+  });
+  await ok('day-present and an inline edit cannot overwrite the same revision',async()=>{
+    const s=await snapshot(first);await waitRevision(second,s.revision);const target=unused[0];
+    const bodies=[{kind:'day-attendance',date,studentId:target,baseRevision:s.revision},{...cell(target,0,2,'absent'),baseRevision:s.revision}];
+    const responses=await Promise.all([first,second].map((c,i)=>c.request('/api/mutate',{method:'POST',body:JSON.stringify(bodies[i])})));assert.deepEqual(responses.map(r=>r.status).sort(),[200,409]);
+    await Promise.all(clients.map(c=>waitRevision(c,s.revision+1)));for(const c of clients)assert.equal(c.snapshot().revision,s.revision+1);
+    if(responses[0].status===200)for(let p=1;p<=6;p++)assert.equal(domain.getRecord(first.snapshot().state,target,date,p).status,'present');else assert.equal(domain.getRecord(first.snapshot().state,target,date,2).status,'absent');
+    assert.deepEqual(first.snapshot().state.attendance,second.snapshot().state.attendance);
+  });
+  await ok('day-present rejects excluded school dates and unknown pupils',async()=>{
+    for(const day of ['2026-12-11','2026-12-25'])await post(first,{kind:'day-attendance',date:day,studentId:unused[0]},400);
+    await post(first,{kind:'day-attendance',date,studentId:'missing'},400);
   });
   console.log(JSON.stringify({individualSdkGroups:checks,passed:true,fixture:'fully synthetic',productionWrites:0}));
 }finally{for(const client of clients)client.dispose();await env.cleanup()}

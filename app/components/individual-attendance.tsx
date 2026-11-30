@@ -1,34 +1,27 @@
 import {useState} from 'react';
 import {AlertCircle,Loader2,RotateCcw,Save} from 'lucide-react';
-import type {AttendanceRoom,Snapshot} from '../../lib/types';
-import {expectedStatus,getRecord,individualAttendanceRoom,isTransitionStudent,recordKey,schoolDate,STATUS} from '../../lib/domain';
+import type {Snapshot} from '../../lib/types';
+import {getRecord,individualAttendanceRoom,recordKey,STATUS} from '../../lib/domain';
 import {attendanceInput} from '../../lib/attendance-form';
-import {Modal} from './ui';
+import type {IndividualAttendanceMutation,IndividualAttendanceSelection} from '../../lib/individual-attendance';
 
-export interface IndividualAttendanceMutation {kind:'individual-attendance';date:string;studentId:string;period:number;room:AttendanceRoom;status:'present'|'absent'|null;note:string;baseRevision:number}
-export interface IndividualAttendanceSelection {date:string;studentId:string;period:number}
-export function IndividualAttendanceEditor({snapshot,selection,onClose,onSave}:{snapshot:Snapshot;selection:IndividualAttendanceSelection;onClose:()=>void;onSave:(change:IndividualAttendanceMutation)=>Promise<void>}){
+export function InlineAttendanceDetails({snapshot,selection,onClose,onPeriod,onSave,busy=false}:{snapshot:Snapshot;selection:IndividualAttendanceSelection;onClose:()=>void;onPeriod:(period:number)=>void;onSave:(change:IndividualAttendanceMutation)=>Promise<void>;busy?:boolean}){
   const {state}=snapshot,{date,studentId,period}=selection,student=state.students.find(s=>s.id===studentId)!;
-  const record=getRecord(state,studentId,date,period),initial=record?attendanceInput(state,studentId,date,period).status:null;
-  const [status,setStatus]=useState<'present'|'absent'|null>(initial),[note,setNote]=useState(record?.note??''),[saving,setSaving]=useState(false),[error,setError]=useState('');
-  const changed=status!==initial||note.trim()!==(record?.note??''),planned=expectedStatus(state,studentId,date,period);
-  const save=async()=>{
-    if(saving||!changed)return;setSaving(true);setError('');
-    try{await onSave({kind:'individual-attendance',...selection,room:individualAttendanceRoom(state,studentId,date,period,snapshot.attendanceRecordRooms?.[recordKey(date,studentId,period)]),status,note:status===null?'':note.trim(),baseRevision:snapshot.revision});}
+  const record=getRecord(state,studentId,date,period),status=record?attendanceInput(state,studentId,date,period).status:null;
+  const [note,setNote]=useState(record?.note??''),[saving,setSaving]=useState(false),[error,setError]=useState('');
+  const changed=note.trim()!==(record?.note??''),disabled=busy||saving,day=state.days.find(d=>d.date===date)!;
+  const save=async(reset=false)=>{
+    if(disabled||!record||!reset&&!changed)return;setSaving(true);setError('');
+    try{await onSave({kind:'individual-attendance',...selection,room:individualAttendanceRoom(state,studentId,date,period,snapshot.attendanceRecordRooms?.[recordKey(date,studentId,period)]),status:reset?null:status,note:reset?'':note.trim(),baseRevision:snapshot.revision});}
     catch(e){setError(e instanceof Error?e.message:'출석 기록을 저장하지 못했습니다.');}finally{setSaving(false);}
   };
-  return <Modal title="출결 수정" onClose={()=>{if(!saving)onClose();}} className="individual-attendance-modal">
-    <div className="individual-student"><strong>{student.classNo}반 {student.number}번 {student.name}</strong>{isTransitionStudent(state,studentId)&&<span className="room-tag room-transition">전환3반</span>}</div>
-    <p className="individual-context">{schoolDate(date,true)} · {period}교시</p>
-    <p className="individual-plan">현재 기록: {record?STATUS[record.status].label:'미기록'} <span>예정: {planned==='experience'?'체험학습':'등교'}</span></p>
-    <div className="individual-status" role="group" aria-label="출석 상태 선택">
-      <button type="button" className={status==='present'?'selected present':''} aria-pressed={status==='present'} disabled={saving} onClick={()=>setStatus('present')}>출석</button>
-      <button type="button" className={status==='absent'?'selected absent':''} aria-pressed={status==='absent'} disabled={saving} onClick={()=>setStatus('absent')}>결석</button>
-    </div>
-    <label className="field individual-note"><span>메모</span><textarea aria-label="출석 메모" rows={3} maxLength={300} disabled={saving||status===null} value={note} onChange={e=>setNote(e.target.value)}/></label>
-    {record&&<button className="individual-reset" type="button" disabled={saving||status===null} onClick={()=>{setStatus(null);setNote('');}}><RotateCcw size={16}/>미기록으로 되돌리기</button>}
-    {record&&status===null&&<p className="individual-plan">저장하면 이 교시의 기록과 메모가 미기록으로 바뀝니다.</p>}
+  return <section className="inline-attendance-details" aria-label={`${student.name} 메모와 기록 초기화`}>
+    <div className="inline-attendance-heading"><strong>{student.name} 메모</strong><button className="button secondary compact" disabled={disabled} onClick={onClose}>접기</button></div>
+    <div className="inline-note-periods" role="group" aria-label="메모 교시 선택">{Array.from({length:day.periods},(_,i)=><button key={i} type="button" className={period===i+1?'selected':''} aria-pressed={period===i+1} disabled={disabled} onClick={()=>onPeriod(i+1)}>{i+1}교시</button>)}</div>
+    <p className="individual-plan">{period}교시 기록: {record?STATUS[record.status].label:'미기록'}</p>
+    <label className="field individual-note"><span>메모</span><textarea aria-label={`${student.name} ${period}교시 메모`} rows={2} maxLength={300} disabled={disabled||status===null} value={note} onChange={e=>setNote(e.target.value)}/></label>
+    {!record&&<p className="individual-plan">교시 칸에서 출석·결석을 기록한 뒤 메모를 입력할 수 있습니다.</p>}
     {error&&<div className="inline-alert error" role="alert"><AlertCircle size={17}/>{error}</div>}
-    <div className="modal-actions"><button className="button secondary" disabled={saving} onClick={onClose}>취소</button><button className="button primary" disabled={saving||!changed} onClick={save}>{saving?<Loader2 size={17} className="spin"/>:<Save size={17}/>}저장</button></div>
-  </Modal>;
+    <div className="inline-note-actions"><button className="button secondary compact" disabled={disabled||!record} onClick={()=>{void save(true);}}><RotateCcw size={16}/>미기록으로</button><button className="button primary compact" disabled={disabled||!record||!changed} onClick={()=>{void save();}}>{saving?<Loader2 size={16} className="spin"/>:<Save size={16}/>}메모 저장</button></div>
+  </section>;
 }

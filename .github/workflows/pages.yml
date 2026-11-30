@@ -35,11 +35,11 @@ jobs:
         run: npx --yes firebase-tools@15.36.0 emulators:exec --project demo-school-hub --only firestore --config firebase.emulator.json "node scripts/test-rules-six.mjs"
         env:
           RULES_TEST_PORT: 8180
-      - name: Verify individual attendance and transition permissions
+      - name: Verify individual, whole-day and transition permissions
         run: npx --yes firebase-tools@15.36.0 emulators:exec --project demo-school-hub --only firestore --config firebase.emulator.json "node scripts/test-rules-individual.mjs"
         env:
           RULES_TEST_PORT: 8180
-      - name: Verify original and transition attendance across shared clients
+      - name: Verify original, transition and whole-day shared edits
         run: npx --yes firebase-tools@15.36.0 emulators:exec --project demo-school-hub --only firestore --config firebase.emulator.json "node scripts/test-individual-shared.mjs"
         env:
           RULES_TEST_PORT: 8180

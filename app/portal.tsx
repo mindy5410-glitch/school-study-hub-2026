@@ -7,7 +7,7 @@ import {attendanceChanges,attendanceResetChanges} from '../lib/attendance-form';
 import {CoverageEditor,ScheduleEditor,ScheduleView,type CoverageMutation,type ScheduleMutation} from './components/schedule';
 import {AttendanceView,type Drafts} from './components/attendance';
 import {OriginalView} from './components/original';
-import {IndividualAttendanceEditor,type IndividualAttendanceMutation,type IndividualAttendanceSelection} from './components/individual-attendance';
+import {toggleAttendanceMutation,type IndividualAttendanceMutation,type IndividualAttendanceSelection,type OriginalAttendancePending} from '../lib/individual-attendance';
 import {AddStudentModal,type RosterMutation} from './components/add-student';
 import {RosterManager,type RosterManageMutation} from './components/roster-manager';
 import {TeacherDutyRules} from './components/teacher-duty-rules';
@@ -38,6 +38,7 @@ export default function Portal({displayName,request,onSignOut,onManage}:{display
   const [addingStudent,setAddingStudent]=useState(false),[managingRoster,setManagingRoster]=useState(false),[addInitialStudentId,setAddInitialStudentId]=useState('');
   const [attendanceReset,setAttendanceReset]=useState<AttendanceReset|null>(null),[resetError,setResetError]=useState('');
   const [recordEdit,setRecordEdit]=useState<IndividualAttendanceSelection|null>(null);
+  const [originalPending,setOriginalPending]=useState<OriginalAttendancePending|null>(null),originalWriteLock=useRef(false);
   const [pendingNav,setPendingNav]=useState<(()=>void)|null>(null),[toast,setToast]=useState<Toast|null>(null);
   const dirty=Object.keys(drafts).length>0;
   const attendanceNeedsSave=!!snapshot&&view==='attendance'&&attendanceChanges(snapshot.state,date,room,period,drafts).length>0;
@@ -99,12 +100,22 @@ export default function Portal({displayName,request,onSignOut,onManage}:{display
     }catch(e){setToast({message:e instanceof Error?e.message:'저장하지 못했습니다.',error:true});}finally{setSaving(false);}
   };
   const saveIndividualAttendance=async(payload:IndividualAttendanceMutation)=>{
-    if(!snapshot||saving)return;setSaving(true);
+    if(!snapshot||saving||originalWriteLock.current)return;originalWriteLock.current=true;setSaving(true);setOriginalPending({date:payload.date,studentId:payload.studentId,period:payload.period});
     try{
       const student=snapshot.state.students.find(s=>s.id===payload.studentId);
       await mutate({...payload});setRecordEdit(null);
       setToast({message:`${schoolDate(payload.date)} ${student?.name??''} ${payload.period}교시 ${payload.status===null?'기록을 미기록으로 되돌렸습니다.':'출결을 저장했습니다.'}`});
-    }catch(e){if(e instanceof RequestError&&e.status===409)setToast({message:e.message,error:true});throw e;}finally{setSaving(false);}
+    }catch(e){setToast({message:e instanceof Error?e.message:'출결을 저장하지 못했습니다.',error:true});throw e;}finally{originalWriteLock.current=false;setOriginalPending(null);setSaving(false);}
+  };
+  const toggleOriginalRecord=(selection:IndividualAttendanceSelection)=>{
+    if(!snapshot||saving||originalWriteLock.current)return;setRecordEdit(null);
+    void saveIndividualAttendance(toggleAttendanceMutation(snapshot,selection)).catch(()=>undefined);
+  };
+  const saveStudentDay=async(studentId:string)=>{
+    if(!snapshot||saving||originalWriteLock.current)return;originalWriteLock.current=true;setRecordEdit(null);setSaving(true);setOriginalPending({date,studentId,day:true});
+    try{const student=snapshot.state.students.find(s=>s.id===studentId);await mutate({kind:'day-attendance',date,studentId,baseRevision:snapshot.revision});setToast({message:`${schoolDate(date)} ${student?.name??''} 학생의 하루 전체를 출석으로 저장했습니다.`});}
+    catch(e){setToast({message:e instanceof Error?e.message:'하루 출석을 저장하지 못했습니다.',error:true});}
+    finally{originalWriteLock.current=false;setOriginalPending(null);setSaving(false);}
   };
   const beginAttendanceReset=()=>{
     if(!snapshot||saving)return;
@@ -154,13 +165,12 @@ export default function Portal({displayName,request,onSignOut,onManage}:{display
       {!snapshot?loadError?<section className="panel error-panel"><AlertCircle size={28}/><h2>운영 자료를 불러오지 못했습니다</h2><p>{loadError}</p><button className="button primary" onClick={()=>{setLoadError('');load().catch(e=>setLoadError(e.message));}}>다시 불러오기</button>{loadError.includes('로그인')&&<a href="/signin-with-chatgpt?return_to=%2F" target="_top">로그인하기</a>}</section>:<Loading/>:<>
         {view==='schedule'&&<ScheduleView snapshot={snapshot} date={date} onDate={changeDate} teacher={teacher} onTeacher={setTeacher} scope={scope} onScope={setScope} onEdit={a=>{if(!saving)setEdit(a);}} busy={saving}/>}
         {view==='attendance'&&<AttendanceView snapshot={snapshot} date={date} room={room} period={period} onDate={changeDate} onRoom={r=>guard(()=>{setRoom(r);setAttendanceSearch('');})} onPeriod={p=>guard(()=>setPeriod(p))} drafts={drafts} onDrafts={setDrafts} onSave={saveAttendance} onAddStudent={()=>{setAddInitialStudentId('');setAddingStudent(true);}} onManageRoster={()=>setManagingRoster(true)} onReset={beginAttendanceReset} onUndo={()=>{void beginAttendanceUndo({date,room,period});}} saving={saving} search={attendanceSearch} onSearch={setAttendanceSearch}/>}
-        {view==='original'&&<OriginalView snapshot={snapshot} date={date} onDate={changeDate} classNo={classNo} onClass={setClassNo} search={originalSearch} onSearch={setOriginalSearch} busy={saving} onEditRecord={selection=>guard(()=>setRecordEdit(selection))}/>}
-        {view==='transition'&&<OriginalView snapshot={snapshot} date={date} onDate={changeDate} classNo={0} onClass={setClassNo} search={transitionSearch} onSearch={setTransitionSearch} busy={saving} transition onEditRecord={selection=>guard(()=>setRecordEdit(selection))}/>}
+        {view==='original'&&<OriginalView snapshot={snapshot} date={date} onDate={changeDate} classNo={classNo} onClass={setClassNo} search={originalSearch} onSearch={setOriginalSearch} busy={saving} onToggleRecord={toggleOriginalRecord} onSetDayPresent={id=>{void saveStudentDay(id);}} recordEdit={recordEdit} onRecordDetails={setRecordEdit} onSaveRecord={saveIndividualAttendance} pending={originalPending}/>}
+        {view==='transition'&&<OriginalView snapshot={snapshot} date={date} onDate={changeDate} classNo={0} onClass={setClassNo} search={transitionSearch} onSearch={setTransitionSearch} busy={saving} transition onToggleRecord={toggleOriginalRecord} onSetDayPresent={id=>{void saveStudentDay(id);}} recordEdit={recordEdit} onRecordDetails={setRecordEdit} onSaveRecord={saveIndividualAttendance} pending={originalPending}/>}
       </>}
 
     </main>
     <ServiceFooter/>
-    {recordEdit&&snapshot&&<IndividualAttendanceEditor key={`${recordEdit.date}|${recordEdit.studentId}|${recordEdit.period}`} snapshot={snapshot} selection={recordEdit} onClose={()=>{if(!saving)setRecordEdit(null);}} onSave={saveIndividualAttendance}/>}
 
     {edit&&snapshot&&(edit.extra?<CoverageEditor snapshot={snapshot} source={edit} onClose={()=>{if(!saving)setEdit(null);}} onSave={saveSchedule}/>:<ScheduleEditor snapshot={snapshot} assignmentId={edit.id} onClose={()=>{if(!saving)setEdit(null);}} onSave={saveSchedule}/>)}
     {addingStudent&&snapshot&&<AddStudentModal snapshot={snapshot} date={date} room={room} period={period} initialStudentId={addInitialStudentId} onClose={()=>{if(!saving)setAddingStudent(false);}} onSave={saveRoster}/>}

@@ -1,5 +1,5 @@
 import {changedSchedule,individualAttendanceRoom,isTransitionStudent,periodKey,recordKey,roomLabel,roomRoster,scheduleErrors,schoolDate,slotKey,statusOptions} from './domain';
-import type {AttendanceRoom,AttendanceStatus,Room,Snapshot} from './types';
+import type {AttendanceRoom,AttendanceStatus,DayAttendanceChange,Room,Snapshot} from './types';
 export class MutationError extends Error {constructor(public status:number,message:string){super(message);}}
 export function applyMutation(snapshot:Snapshot,body:Record<string,unknown>,actor:string,now=new Date().toISOString()){
   if(!Number.isInteger(body.baseRevision))throw new MutationError(400,'최신 운영 자료를 다시 불러와 주세요.');
@@ -80,6 +80,20 @@ export function applyMutation(snapshot:Snapshot,body:Record<string,unknown>,acto
     }else throw new MutationError(400,'지원하지 않는 명단 변경입니다.');
     summary=`${schoolDate(day.date)} ${roomLabel(room as Room)} ${student.classNo}반 ${student.number}번 ${student.name} ${body.action==='add'?'추가':'추가 취소'}`;
     details={date:day.date,room,studentId:student.id,startPeriod,endPeriod,action:body.action};
+  }else if(body.kind==='day-attendance'){
+    const day=state.days.find(d=>d.date===body.date),student=state.students.find(s=>s.id===body.studentId);
+    if(!day||!student)throw new MutationError(400,'학생과 운영 날짜를 확인해 주세요.');
+    if(Array.from({length:day.periods},(_,i)=>state.attendance[recordKey(day.date,student.id,i+1)]?.status==='present').every(Boolean))throw new MutationError(400,'이미 모든 교시가 출석으로 기록되어 있습니다.');
+    const changes:DayAttendanceChange[]=[],previous:unknown[]=[];
+    for(let period=1;period<=day.periods;period++){
+      const key=recordKey(day.date,student.id,period),old=state.attendance[key]??null;
+      const room=individualAttendanceRoom(state,student.id,day.date,period,snapshot.attendanceRecordRooms?.[key]);
+      const change:DayAttendanceChange={studentId:student.id,period,room,status:'present',note:old?.note??''};
+      changes.push(change);previous.push({studentId:student.id,period,record:old});
+      state.attendance[key]={...change,date:day.date,updatedAt:now,updatedBy:actor};
+    }
+    summary=`${schoolDate(day.date)} ${student.name} 하루 전체 출석`;
+    details={date:day.date,studentId:student.id,periods:day.periods,rooms:Object.fromEntries(changes.map(c=>[String(c.period),c.room])),changes,previous,action:'save'};
   }else if(body.kind==='individual-attendance'){
     const day=state.days.find(d=>d.date===body.date),period=body.period,student=state.students.find(s=>s.id===body.studentId),room=body.room;
     if(!day||!student||typeof room!=='number'||![0,1,2].includes(room)||!Number.isInteger(period)||Number(period)<1||Number(period)>day.periods)throw new MutationError(400,'학생과 운영 날짜·교시를 확인해 주세요.');
@@ -89,7 +103,7 @@ export function applyMutation(snapshot:Snapshot,body:Record<string,unknown>,acto
     if(typeof body.note!=='string'||body.note.length>300)throw new MutationError(400,'메모는 300자 이내로 입력해 주세요.');
     if(body.status===null&&body.note.trim())throw new MutationError(400,'미기록으로 되돌리면 메모도 함께 지워집니다.');
     const key=recordKey(day.date,student.id,Number(period)),previous=state.attendance[key]??null;
-    const change={studentId:student.id,status:body.status,note:body.note.trim()};
+    const change={studentId:student.id,status:body.status,note:body.note};
     if(body.status===null)delete state.attendance[key];
     else state.attendance[key]={studentId:student.id,date:day.date,period:Number(period),room:room as AttendanceRoom,status:body.status,note:change.note,updatedAt:now,updatedBy:actor};
     summary=`${schoolDate(day.date)} ${student.name} ${period}교시 ${body.status===null?'기록 초기화':'출석 기록 수정'}`;

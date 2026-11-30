@@ -17,8 +17,8 @@ service cloud.firestore {
     //   Modern records add previousStatus/previousNote captured from the actual
     //   pre-write resource. These are not supplied by a trusted client claim.
     //   room0 is direct original/transition attendance, never a teaching room.
-    //   It is writable only with a single-pupil individual-attendance event and
-    //   a count1 save/reset marker. Transition pupils cannot enter A/B rosters.
+    //   It is writable only with single-pupil individual/day attendance events
+    //   and count1 markers. Transition pupils cannot enter A/B rosters.
     //   Existing room0 facts may move into a current A/B plan for non-transition
     //   pupils. Existing room1/2 facts/tombstones keep their room locks.
     // attendancePeriods/{date|room|period}: date, room, period, revision, count,
@@ -26,6 +26,10 @@ service cloud.firestore {
     //   Every modern record matches this marker. Its first record is checked;
     //   count is bounded metadata, not proof that every record was committed.
     //   Clients expose undo only with complete matching raw-record metadata.
+    // history kind day-attendance marks one pupil present in all6/7 periods,
+    //   preserves each note, and records an exact period->room map. History
+    //   proves periods1-3; the mandatory head update proves periods4-7. Each
+    //   written fact and marker proves its counterpart, within rule call caps.
     // dailyRosters/{date}: additional pupils for one existing school date.
     //   Exact top-level fields are date, students, revision, updatedAt,
     //   updatedBy, actorName, lastStudentId, lastAction. students holds at most
@@ -85,7 +89,9 @@ service cloud.firestore {
     }
     function fields(d, keys) { return d is map && d.keys().hasOnly(keys) && d.keys().hasAll(keys); }
     function text(s, min, max) { return s is string && s.size() >= min && s.size() <= max; }
-    function stamp(time, uid) { return time is timestamp && time == request.time && text(uid,1,128) && uid == request.auth.uid; }
+    // All write validators require the pinned owner/member first. Equality to
+    // these built-ins supplies the exact timestamp and bounded authenticated UID.
+    function stamp(time, uid) { return time == request.time && uid == request.auth.uid; }
     function actor(name) { return text(name, 1, 80) && ((ownerId() && name == '관리자') || (sharedIdentity() && name == '공용 접속')); }
     function sameKeys(a,b) { return a is map && b is map && a.size() == b.size() && a.keys().hasOnly(b.keys()); }
     function inBatch(revision) {
@@ -148,8 +154,12 @@ service cloud.firestore {
       let log=getAfter(/databases/$(database)/documents/history/$(d.lastLog)).data;
       return fields(d,['revision','updatedAt','updatedBy','lastLog'])
         && d.revision is int && d.revision == resource.data.revision+1 && d.revision <= 100000
-        && stamp(d.updatedAt,d.updatedBy) && text(d.lastLog,20,20) && d.lastLog.matches('^[A-Za-z0-9]{20}$')
-        && log.revision == d.revision && log.actorUid == request.auth.uid && log.createdAt == request.time;
+        // Built-in request values already provide the exact timestamp/UID
+        // types; the anchored regex also supplies lastLog's exact length.
+        && d.updatedAt == request.time && d.updatedBy == request.auth.uid
+        && d.lastLog is string && d.lastLog.matches('^[A-Za-z0-9]{20}$')
+        && log.revision == d.revision && log.actorUid == request.auth.uid && log.createdAt == request.time
+        && (log.kind == 'day-attendance' ? dayHeadRecords(log) : true);
     }
     function validScheduleShape(d) {
       return fields(d,['assignments','counts','revision','updatedAt','updatedBy'])
@@ -327,33 +337,65 @@ service cloud.firestore {
         || (old.size() > 0 && old.room == d.room)
         || additionalStudent(d.date,d.room,d.studentId);
     }
+    function eligibleIndividualRoom(d,old) {
+      return (d.room == 0 && (transitionStudent(d.studentId)
+          || (!plannedStudent(d.date,d.studentId) && additionalRoom(d.date,d.studentId) == 0)))
+        || (d.room in [1,2] && !transitionStudent(d.studentId) && eligibleABAttendance(d,old));
+    }
+    function attendanceLogScope(d,log) {
+      return log.kind == 'day-attendance'
+        ? d.date == log.date && d.room == log.rooms.get(string(d.period),-1)
+        : attendanceScope(d,log);
+    }
     function individualAttendance(d,old,log) {
       return knownStudent(d.studentId) && d.status in ['present','absent','unrecorded']
         && log.studentId == d.studentId && log.firstStudentId == d.studentId
         && log.action in ['save','reset']
-        && ((d.room == 0 && (transitionStudent(d.studentId)
-              || (!plannedStudent(d.date,d.studentId) && additionalRoom(d.date,d.studentId) == 0)))
-          || (d.room in [1,2] && !transitionStudent(d.studentId) && eligibleABAttendance(d,old)))
+        && eligibleIndividualRoom(d,old)
         && modernAttendance(d,old,log);
+    }
+    function validDayRecord(d,id,old,log) {
+      let marker=periodAfter(d.date,d.room,d.period);
+      // The mandatory validated event supplies typed revision/actor/time once.
+      // Captured previousNote is the actual old note; equality preserves bytes.
+      return fields(d,['studentId','date','period','room','status','note','updatedAt','updatedBy','actorName','revision','previousStatus','previousNote'])
+        && d.studentId == log.studentId && log.firstStudentId == d.studentId
+        && validAttendancePeriod(d.date,d.room,d.period) && id == d.date+'|'+d.studentId+'|'+string(d.period)
+        && sameAttendanceIdentity(d,old) && attendanceLogScope(d,log) && eligibleIndividualRoom(d,old)
+        && d.status == 'present' && capturedPrevious(d,old) && d.note == d.previousNote
+        && d.revision is int && d.revision == log.revision && d.updatedAt == log.createdAt
+        && d.updatedBy == log.actorUid && d.actorName == log.actorName
+        && marker.revision == d.revision && marker.firstStudentId == d.studentId;
     }
     function validAttendance(d,id,old) {
       let log=nextLog();
-      return text(d.studentId,1,10) && validAttendancePeriod(d.date,d.room,d.period)
+      return log.kind == 'day-attendance' ? validDayRecord(d,id,old,log)
+        : text(d.studentId,1,10) && validAttendancePeriod(d.date,d.room,d.period)
         && id == d.date+'|'+d.studentId+'|'+string(d.period)
         && sameAttendanceIdentity(d,old)
         && attendanceStatus(d.status)
         && text(d.note,0,300) && (d.status != 'unrecorded' || d.note == '')
         && stamp(d.updatedAt,d.updatedBy) && actor(d.actorName) && inBatch(d.revision)
-        && attendanceScope(d,log)
+        && attendanceLogScope(d,log)
         && ((log.kind == 'attendance' && d.room in [1,2] && !transitionStudent(d.studentId)
             && eligibleABAttendance(d,old) && (legacyAttendance(d,log) || modernAttendance(d,old,log)))
           || (log.kind == 'individual-attendance' && individualAttendance(d,old,log)));
+    }
+    function validDayPeriodMarker(d,id,log,record) {
+      return fields(d,['date','room','period','revision','count','firstStudentId','undoable','action','updatedAt','updatedBy','actorName'])
+        && validAttendancePeriod(d.date,d.room,d.period) && id == periodId(d.date,d.room,d.period)
+        && d.date == log.date && d.room == log.rooms[string(d.period)]
+        && d.count is int && d.count == 1 && d.firstStudentId == log.studentId && d.undoable == true && d.action == 'save'
+        && d.revision is int && d.revision == log.revision && d.updatedAt == log.createdAt
+        && d.updatedBy == log.actorUid && d.actorName == log.actorName
+        && record.revision == d.revision && record.room == d.room;
     }
     function validPeriodMarker(d,id,old) {
       let log=nextLog();
       let recordId=d.date+'|'+d.firstStudentId+'|'+string(d.period);
       let record=getAfter(/databases/$(database)/documents/attendance/$(recordId)).data;
-      return fields(d,['date','room','period','revision','count','firstStudentId','undoable','action','updatedAt','updatedBy','actorName'])
+      return log.kind == 'day-attendance' ? validDayPeriodMarker(d,id,log,record)
+        : fields(d,['date','room','period','revision','count','firstStudentId','undoable','action','updatedAt','updatedBy','actorName'])
         && validAttendancePeriod(d.date,d.room,d.period) && id == periodId(d.date,d.room,d.period)
         && d.count is int && d.count >= 1 && d.count <= 100 && text(d.firstStudentId,1,10)
         && d.undoable is bool && d.action in ['save','reset','undo']
@@ -361,7 +403,7 @@ service cloud.firestore {
         && ((log.kind == 'attendance' && d.room in [1,2])
           || (log.kind == 'individual-attendance' && d.count == 1
             && log.studentId == d.firstStudentId && d.action in ['save','reset']))
-        && attendanceScope(d,log) && log.action == d.action
+        && attendanceLogScope(d,log) && log.action == d.action
         && log.firstStudentId == d.firstStudentId && log.actorName == d.actorName
         && record.revision == d.revision && record.studentId == d.firstStudentId && attendanceScope(d,record)
         && record.updatedAt == d.updatedAt && record.updatedBy == d.updatedBy
@@ -429,6 +471,34 @@ service cloud.firestore {
         && marker.revision == d.revision && marker.count == 1 && marker.firstStudentId == d.studentId
         && attendanceScope(d,marker) && marker.action == d.action && marker.undoable == true
         && stamp(marker.updatedAt,marker.updatedBy) && marker.actorName == d.actorName;
+    }
+    function dayRoom(room) { return room is int && room in [0,1,2]; }
+    function validDayRooms(d) {
+      let keys=d.periods == 7 ? ['1','2','3','4','5','6','7'] : ['1','2','3','4','5','6'];
+      return fields(d.rooms,keys)
+        && dayRoom(d.rooms['1']) && dayRoom(d.rooms['2']) && dayRoom(d.rooms['3'])
+        && dayRoom(d.rooms['4']) && dayRoom(d.rooms['5']) && dayRoom(d.rooms['6'])
+        && (d.periods == 6 || dayRoom(d.rooms['7']));
+    }
+    function dayRecordMatches(log,period) {
+      let id=log.date+'|'+log.studentId+'|'+string(period);
+      let record=getAfter(/databases/$(database)/documents/attendance/$(id)).data;
+      // The key fixes date/student/period, and the required current write checks
+      // those exact fields. Avoid repeating that schema proof in this join.
+      return record.revision == log.revision && record.room == log.rooms[string(period)] && record.status == 'present'
+        && record.updatedAt == log.createdAt && record.updatedBy == log.actorUid;
+    }
+    function dayHeadRecords(log) {
+      return dayRecordMatches(log,4) && dayRecordMatches(log,5) && dayRecordMatches(log,6)
+        && (log.periods != 7 || dayRecordMatches(log,7));
+    }
+    function validDayAttendanceLog(d) {
+      return fields(d,['revision','kind','date','studentId','room','period','periods','rooms','firstStudentId','action','actorUid','actorName','createdAt'])
+        && d.kind == 'day-attendance' && validLogStamp(d) && knownStudent(d.studentId)
+        && d.period == 1 && validAttendancePeriod(d.date,d.room,d.period)
+        && d.periods is int && d.periods in [6,7] && d.periods == config().days.get(d.date,0)
+        && d.firstStudentId == d.studentId && d.action == 'save' && validDayRooms(d) && d.room == d.rooms['1']
+        && dayRecordMatches(d,1) && dayRecordMatches(d,2) && dayRecordMatches(d,3);
     }
     function validRosterShape(d,date) {
       let log=nextLog();
@@ -640,6 +710,7 @@ service cloud.firestore {
           || (request.resource.data.kind == 'coverage' && validCoverageLog(request.resource.data))
           || (request.resource.data.kind == 'attendance' && validAttendanceLog(request.resource.data))
           || (request.resource.data.kind == 'individual-attendance' && validIndividualAttendanceLog(request.resource.data))
+          || (request.resource.data.kind == 'day-attendance' && validDayAttendanceLog(request.resource.data))
           || (request.resource.data.kind == 'roster' && validRosterLog(request.resource.data))
           || (request.resource.data.kind == 'roster-batch' && validRosterBatchLog(request.resource.data)));
       allow update,delete: if false;

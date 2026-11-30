@@ -1,6 +1,6 @@
 import {collection,doc,getDocFromServer,limit,onSnapshot,onSnapshotsInSync,orderBy,query,runTransaction,serverTimestamp,type Firestore,type Unsubscribe} from 'firebase/firestore';
 import type {Auth,User} from 'firebase/auth';
-import type {AttendanceChange,AttendanceRoom,Room,RosterDateEntry,Snapshot} from './types';
+import type {AttendanceChange,AttendanceRoom,DayAttendanceChange,Room,RosterDateEntry,Snapshot} from './types';
 import {periodKey,recordKey,roomLabel,schoolDate} from './domain';
 import {applyMutation,MutationError} from './mutations';
 import {attendanceUndoFromCloud,buildCloudConfig,cloudExtraSchedule,cloudSchedule,cloudRoster,rosterParticipants,decodeInitialData,stateWithSchedule,type CloudConfig,type CloudSchedule,type CloudExtraSchedule,type CloudPeriod,type CloudHead,type CloudAttendance,type CloudHistory,type CloudRoster} from './cloud-model';
@@ -34,6 +34,7 @@ export function createSharedClient(db:Firestore,auth:Auth,user:User,actorName:st
         history:[...history.entries()].map(([id,h])=>{
           const context=`${schoolDate(h.date)} ${roomLabel(h.room)} ${h.period}교시`;
           const summary=h.kind==='transition-plan'?'전환3반 소속 분리':h.kind==='service-plan'?'교내봉사 안내 명단 갱신':h.kind==='coverage'&&h.reason?h.reason:h.kind==='schedule'||h.kind==='coverage'?`${context} ${h.fromTeacher||'미배정'} → ${h.toTeacher||'미배정'}${h.swapId?' (맞교환)':''}`
+            :h.kind==='day-attendance'?`${schoolDate(h.date)} ${state.students.find(s=>s.id===h.studentId)?.name??''} 하루 전체 출석`
             :h.kind==='individual-attendance'?`${schoolDate(h.date)} ${state.students.find(s=>s.id===h.studentId)?.name??''} ${h.period}교시 ${h.action==='reset'?'기록 초기화':'출석 기록 수정'}`
             :h.kind==='roster-batch'?`${state.students.find(s=>s.id===h.studentId)?.name??h.studentId} · ${Object.keys(h.entries??{}).sort().map(d=>schoolDate(d)).join(', ')} ${h.action==='add'?'학생 추가':'추가 취소'}`
             :h.kind==='roster'?`${schoolDate(h.date)} ${roomLabel(h.room)} ${state.students.find(s=>s.id===h.studentId)?.name??h.studentId} ${h.action==='add'?'학생 추가':h.action==='update'?'등교 일정 수정':'추가 일정 취소'}`
@@ -65,9 +66,13 @@ export function createSharedClient(db:Firestore,auth:Auth,user:User,actorName:st
   }
   async function mutate(body:Record<string,unknown>){
     active();const before=await waitForRevision(),validated=applyMutation(before,body,actorName);
-    const attendanceOperation=body.kind==='attendance'||body.kind==='attendance-undo'||body.kind==='individual-attendance';
-    const inputChanges=attendanceOperation?(validated.details as {changes:AttendanceChange[]}).changes:[];
-    const markerRef=attendanceOperation?doc(db,'attendancePeriods',periodKey(String(body.date),body.room as AttendanceRoom,Number(body.period))):null;
+    const dayOperation=body.kind==='day-attendance';
+    const attendanceOperation=body.kind==='attendance'||body.kind==='attendance-undo'||body.kind==='individual-attendance'||dayOperation;
+    const inputChanges=attendanceOperation?(validated.details as {changes:(AttendanceChange&{period?:number;room?:AttendanceRoom})[]}).changes:[];
+    const changePeriod=(c:typeof inputChanges[number])=>dayOperation?c.period!:Number(body.period);
+    const changeRoom=(c:typeof inputChanges[number])=>dayOperation?c.room!:body.room as AttendanceRoom;
+    const markerRefs=attendanceOperation?(dayOperation?inputChanges.map(c=>doc(db,'attendancePeriods',periodKey(String(body.date),changeRoom(c),changePeriod(c)))):[doc(db,'attendancePeriods',periodKey(String(body.date),body.room as AttendanceRoom,Number(body.period)))]):[];
+    const markerRef=markerRefs[0]??null;
     const batchEntries=body.kind==='roster-batch'?[...body.entries as RosterDateEntry[]].sort((a,b)=>a.date.localeCompare(b.date)):[];
     const logRef=doc(collection(db,'history'));
     let seenRevision=before.revision;
@@ -85,8 +90,9 @@ export function createSharedClient(db:Firestore,auth:Auth,user:User,actorName:st
         const rosterRef=rosterRefs[0];
         serverState.additionalParticipants=[...(before.state.additionalParticipants??[]).filter(p=>!rosterDates.includes(p.date)),...rosterParticipants(rosterSnapshots.filter(s=>s.exists()).map(s=>s.data() as CloudRoster))];
         serverState.attendance={...before.state.attendance};
-        const markerSnapshot=markerRef?await tx.get(markerRef):null;
-        const recordRefs=inputChanges.map(c=>doc(db,'attendance',recordKey(String(body.date),c.studentId,Number(body.period))));
+        const markerSnapshots=await Promise.all(markerRefs.map(ref=>tx.get(ref)));
+        const markerSnapshot=markerSnapshots[0]??null;
+        const recordRefs=inputChanges.map(c=>doc(db,'attendance',recordKey(String(body.date),c.studentId,changePeriod(c))));
         const recordSnapshots=await Promise.all(recordRefs.map(ref=>tx.get(ref)));
         const oldRecords=recordSnapshots.map(s=>s.exists()?s.data() as CloudAttendance:undefined);
         for(let i=0;i<oldRecords.length;i++){
@@ -122,6 +128,15 @@ export function createSharedClient(db:Firestore,auth:Auth,user:User,actorName:st
           const date=String(body.date),studentId=String(body.studentId),action=(result.details as {action:CloudRoster['lastAction']}).action;
           tx.set(rosterRef!,cloudRoster(result.state,date,studentId,action,user.uid,actorName,timestamp,nextRevision));
           tx.set(logRef,{revision:nextRevision,kind:'roster',date,room:body.room,period:body.startPeriod,endPeriod:body.endPeriod,studentId,action,actorUid:user.uid,actorName,createdAt:timestamp});
+        }else if(result.kind==='day-attendance'){
+          const d=result.details as {date:string;studentId:string;periods:number;rooms:Record<string,AttendanceRoom>;changes:DayAttendanceChange[]};
+          for(let i=0;i<d.changes.length;i++){
+            const change=d.changes[i],old=oldRecords[i],id=recordKey(d.date,change.studentId,change.period);
+            if(id!==recordRefs[i].id||change.room!==changeRoom(inputChanges[i]))throw new MutationError(409,'학생의 관리반이 바뀌었습니다. 최신 출석부에서 다시 확인해 주세요.');
+            tx.set(recordRefs[i],{studentId:change.studentId,date:d.date,period:change.period,room:change.room,status:'present',note:change.note,previousStatus:old?.status??'unrecorded',previousNote:old?.note??'',updatedAt:timestamp,updatedBy:user.uid,actorName,revision:nextRevision});
+            tx.set(markerRefs[i],{date:d.date,room:change.room,period:change.period,revision:nextRevision,count:1,firstStudentId:d.studentId,undoable:true,action:'save',updatedAt:timestamp,updatedBy:user.uid,actorName});
+          }
+          tx.set(logRef,{revision:nextRevision,kind:'day-attendance',date:d.date,room:d.rooms['1'],period:1,periods:d.periods,rooms:d.rooms,studentId:d.studentId,firstStudentId:d.studentId,action:'save',actorUid:user.uid,actorName,createdAt:timestamp});
         }else{
           const details=result.details as {changes:AttendanceChange[];action:'save'|'reset'|'undo'};
           const changes=details.changes,date=String(body.date),period=Number(body.period),room=body.room as AttendanceRoom;

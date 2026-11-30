@@ -91,8 +91,27 @@ async function harness({transitions=[],legacyConfig=false}={}){
       return event;
     });
   }
+  async function day(studentId,{date=first,rooms:roomOverrides={},skipRecords=[],skipMarkers=[],mutateRecord,mutateMarker,mutateEvent,extraStudent,head=true,history=true}={}){
+    const periods=state.days.find(d=>d.date===date)?.periods??6,config=await read('school/config'),roster=await read('dailyRosters/'+date);
+    const old=await Promise.all(Array.from({length:periods},(_,i)=>read(`attendance/${date}|${studentId}|${i+1}`)));
+    const rooms=Object.fromEntries(old.map((record,i)=>[String(i+1),roomOverrides[i+1]??(config.transitionStudents?.[studentId]?0:config.groups[date+'-1']?.[studentId]?1:config.groups[date+'-2']?.[studentId]?2:roster?.students?.[studentId]?.room??(record?.room===1||record?.room===2?record.room:0))]));
+    return transact(({batch,revision,at})=>{
+      for(let period=1;period<=periods;period++){
+        const room=rooms[String(period)],previous=old[period-1],record={studentId,date,room,period,status:'present',note:previous?.note??'',previousStatus:previous?.status??'unrecorded',previousNote:previous?.note??'',revision,updatedAt:at,updatedBy:uid,actorName};
+        if(mutateRecord)mutateRecord(record,period);
+        if(!skipRecords.includes(period))batch.set(doc(db,`attendance/${date}|${studentId}|${period}`),record);
+        if(period===1&&extraStudent)batch.set(doc(db,`attendance/${date}|${extraStudent}|1`),{...record,studentId:extraStudent});
+        const marker={date,room,period,revision,count:1,firstStudentId:studentId,undoable:true,action:'save',updatedAt:at,updatedBy:uid,actorName};
+        if(mutateMarker)mutateMarker(marker,period);
+        if(!skipMarkers.includes(period))batch.set(doc(db,`attendancePeriods/${date}|${room}|${period}`),marker);
+      }
+      const event={kind:'day-attendance',date,studentId,room:rooms['1'],period:1,periods,rooms,firstStudentId:studentId,action:'save'};
+      if(mutateEvent)mutateEvent(event);
+      return event;
+    },{head,history});
+  }
   async function seed(path,value){await env.withSecurityRulesDisabled(async context=>{await setDoc(doc(context.firestore(),path),value)})}
-  const h={env,owner,db,anonymous,state,read,bootstrap,configAt,attendance,roster,seed};harnesses.push(h);return h;
+  const h={env,owner,db,anonymous,state,read,bootstrap,configAt,attendance,roster,day,seed};harnesses.push(h);return h;
 }
 try{
   const h=await harness({transitions:transitionIds});
@@ -195,11 +214,60 @@ try{
   await bad('transition cannot retain stale A/B plan by managed update',h.roster(pending,{room:2,action:'update',startPeriod:2}));
   await good('stale transition A/B plan may be cancelled safely',h.roster(pending,{room:2,action:'cancel'}));
 
+  const dayPupil=unused[9],dayHead=await h.read('school/live'),oldStatuses=['present','late','early','absent','experience','unrecorded'];
+  for(let period=1;period<=6;period++)await h.seed(`attendance/${first}|${dayPupil}|${period}`,{studentId:dayPupil,date:first,period,room:0,status:oldStatuses[period-1],note:period===6?'':`  preserve ${period}\n\t `,revision:dayHead.revision,updatedAt:stamp,updatedBy:'owner-test',actorName:'관리자'});
+  await good('six-period whole day captures each previous status and exact note',h.day(dayPupil));
+  const afterDay=await h.read('school/live');
+  for(let period=1;period<=6;period++){
+    const record=await h.read(`attendance/${first}|${dayPupil}|${period}`),marker=await h.read(`attendancePeriods/${first}|0|${period}`);
+    assert.equal(record.status,'present');assert.equal(record.previousStatus,oldStatuses[period-1]);assert.equal(record.note,period===6?'':`  preserve ${period}\n\t `);assert.equal(record.previousNote,record.note);assert.equal(record.revision,afterDay.revision);assert.equal(marker.revision,record.revision);assert.equal(marker.count,1);
+  }
+  await bad('whole day cannot skip an already-present record',h.day(dayPupil,{skipRecords:[4]}));
+  await bad('whole day cannot skip one count1 marker',h.day(dayPupil,{skipMarkers:[5]}));
+  await bad('whole day cannot change a note',h.day(dayPupil,{mutateRecord:(d,p)=>{if(p===3)d.note=d.note.trim()}}));
+  await bad('whole day cannot forge a prior status',h.day(dayPupil,{mutateRecord:(d,p)=>{if(p===2)d.previousStatus='experience'}}));
+  await bad('whole day cannot forge a prior note',h.day(dayPupil,{mutateRecord:(d,p)=>{if(p===2)d.previousNote='forged'}}));
+  await bad('whole day cannot mark one cell absent',h.day(dayPupil,{mutateRecord:(d,p)=>{if(p===2)d.status='absent'}}));
+  await bad('whole day cannot change the target pupil',h.day(dayPupil,{mutateRecord:(d,p)=>{if(p===2)d.studentId=unused[10]}}));
+  await bad('whole day cannot include an extra pupil',h.day(dayPupil,{extraStudent:unused[10]}));
+  await bad('whole day marker cannot count2',h.day(dayPupil,{mutateMarker:(d,p)=>{if(p===3)d.count=2}}));
+  await bad('whole day marker cannot reset',h.day(dayPupil,{mutateMarker:(d,p)=>{if(p===3)d.action='reset'}}));
+  await bad('whole day marker cannot choose another pupil',h.day(dayPupil,{mutateMarker:(d,p)=>{if(p===3)d.firstStudentId=unused[10]}}));
+  await bad('whole day event cannot reset',h.day(dayPupil,{mutateEvent:d=>{d.action='reset'}}));
+  await bad('whole day event cannot claim seven periods on Monday',h.day(dayPupil,{mutateEvent:d=>{d.periods=7;d.rooms['7']=0}}));
+  await bad('whole day event cannot omit a room',h.day(dayPupil,{mutateEvent:d=>{delete d.rooms['6']}}));
+  await bad('whole day event cannot add an eighth room',h.day(dayPupil,{mutateEvent:d=>{d.rooms['8']=0}}));
+  await bad('whole day event cannot use a room string',h.day(dayPupil,{mutateEvent:d=>{d.rooms['3']='0'}}));
+  await bad('whole day event cannot alter its anchor',h.day(dayPupil,{mutateEvent:d=>{d.period=2}}));
+  await bad('whole day event cannot alter its student anchor',h.day(dayPupil,{mutateEvent:d=>{d.firstStudentId=unused[10]}}));
+  await bad('whole day event rejects extra fields',h.day(dayPupil,{mutateEvent:d=>{d.extra=true}}));
+  await bad('whole day requires live head commit',h.day(dayPupil,{head:false}));
+  await bad('whole day requires its history commit',h.day(dayPupil,{history:false}));
+  await bad('whole day rejects excluded December11',h.day(dayPupil,{date:'2026-12-11'}));
+  await bad('whole day rejects excluded December25',h.day(dayPupil,{date:'2026-12-25'}));
+  await bad('whole day rejects an unknown pupil',h.day('missing'));
+  const sevenPupil=unused[10];
+  await good('seven-period current additional roster with maximal20-read path',h.roster(sevenPupil,{date:second,room:2,endPeriod:7}));
+  await good('seven-period whole day saves all facts and markers atomically',h.day(sevenPupil,{date:second}));
+  await bad('seven-period day cannot omit its seventh fact',h.day(sevenPupil,{date:second,skipRecords:[7]}));
+  await bad('seven-period day cannot omit its seventh marker',h.day(sevenPupil,{date:second,skipMarkers:[7]}));
+  await bad('seven-period day cannot mark its seventh fact absent',h.day(sevenPupil,{date:second,mutateRecord:(d,p)=>{if(p===7)d.status='absent'}}));
+  await bad('seven-period event cannot claim only six periods',h.day(sevenPupil,{date:second,mutateEvent:d=>{d.periods=6;delete d.rooms['7']}}));
+  await bad('day room resolution cannot move an active A/B pupil to0',h.day(sevenPupil,{date:second,rooms:{3:0}}));
+  await good('transition whole day uses room0 in all seven periods',h.day(unused[0],{date:second}));
+  await bad('transition whole day cannot use A/B in one period',h.day(unused[0],{date:second,rooms:{7:2}}));
+  const mixed=unused[11],mixedHead=await h.read('school/live');
+  for(const [period,room] of [[1,2],[2,0],[7,2]])await h.seed(`attendance/${second}|${mixed}|${period}`,{studentId:mixed,date:second,period,room,status:period===7?'unrecorded':'absent',note:period===7?'':'  mixed note  ',revision:mixedHead.revision,updatedAt:stamp,updatedBy:'owner-test',actorName:'관리자'});
+  await good('whole day preserves mixed historical A/B and direct0 rooms',h.day(mixed,{date:second}));
+  assert.equal((await h.read(`attendance/${second}|${mixed}|1`)).room,2);assert.equal((await h.read(`attendance/${second}|${mixed}|3`)).room,0);assert.equal((await h.read(`attendance/${second}|${mixed}|7`)).room,2);
+  await bad('whole day cannot move an old historical A/B fact to0',h.day(mixed,{date:second,rooms:{1:0}}));
+
   await bad('anonymous attendance query',getDocs(collection(h.anonymous,'attendance')));
   await bad('anonymous room0 marker read',getDoc(doc(h.anonymous,`attendancePeriods/${first}|0|1`)));
   const old=await harness({legacyConfig:true});
   await good('bootstrap accepts absent transition map',old.bootstrap());
   await good('old config permits known nonmember direct cell',old.attendance([unused[6]],{status:'absent'}));
   await good('old config retains ordinary A/B saves',old.attendance([planned[0]],{room:1,kind:'attendance'}));
+  await good('old config permits whole-day attendance without transition metadata',old.day(unused[7]));
   console.log(JSON.stringify({individualRulesChecks:checks,syntheticOnly:true,productionWrites:0}));
 }finally{for(const h of harnesses)await h.env.cleanup()}
