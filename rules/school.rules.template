@@ -5,6 +5,8 @@ service cloud.firestore {
     // school/config: immutable bounded master JSON + immutable lookup maps,
     //   created once by the pinned owner after validating the initial-data digest.
     //   studentIds contains the 315 master pupil IDs with literal true values.
+    //   Optional transitionStudents is an immutable subset of studentIds with
+    //   literal true values; absent means the legacy empty transition roster.
     // school/live: revision (int), updatedAt (timestamp), updatedBy (uid), lastLog.
     // school/schedule: slot->teacher and teacher->count maps, revision, edit stamp.
     // school/extraSchedule: at most 140 added slot assignments, all 13 teacher
@@ -14,6 +16,11 @@ service cloud.firestore {
     //   'unrecorded' is a reversible tombstone; client deletion is forbidden.
     //   Modern records add previousStatus/previousNote captured from the actual
     //   pre-write resource. These are not supplied by a trusted client claim.
+    //   room0 is direct original/transition attendance, never a teaching room.
+    //   It is writable only with a single-pupil individual-attendance event and
+    //   a count1 save/reset marker. Transition pupils cannot enter A/B rosters.
+    //   Existing room0 facts may move into a current A/B plan for non-transition
+    //   pupils. Existing room1/2 facts/tombstones keep their room locks.
     // attendancePeriods/{date|room|period}: date, room, period, revision, count,
     //   firstStudentId, undoable, action, updatedAt, updatedBy, actorName.
     //   Every modern record matches this marker. Its first record is checked;
@@ -90,20 +97,35 @@ service cloud.firestore {
         && period >= 1 && period <= config().days.get(date,0)
         && (room == 1 || date <= '2026-12-01');
     }
+    function validAttendancePeriod(date,room,period) {
+      return room is int && (room == 0 ? validPeriod(date,1,period) : validPeriod(date,room,period));
+    }
     function knownStudent(id) {
       return text(id,1,10) && config().get('studentIds',{}).get(id,false) == true;
+    }
+    function transitionStudent(id) {
+      return config().get('transitionStudents',{}).get(id,false) == true;
     }
     function plannedStudent(date,id) {
       return config().groups.get(date+'-1',{}).get(id,false) == true
         || config().groups.get(date+'-2',{}).get(id,false) == true;
     }
+    function additionalRoom(date,id) {
+      let roster=get(/databases/$(database)/documents/dailyRosters/$(date));
+      return roster == null ? 0 : roster.data.students.get(id,{}).get('room',0);
+    }
     function additionalStudent(date,room,id) {
-      return knownStudent(id)
-        && exists(/databases/$(database)/documents/dailyRosters/$(date))
-        && get(/databases/$(database)/documents/dailyRosters/$(date)).data.students.get(id,{}).get('room',0) == room;
+      return knownStudent(id) && additionalRoom(date,id) == room;
+    }
+    function validTransitionConfig(d) {
+      let pupils=d.get('transitionStudents',{});
+      return pupils is map && pupils.size() <= 315
+        && pupils.keys().hasOnly(d.studentIds.keys()) && pupils.values().hasOnly([true]);
     }
     function validInitialConfig(d) {
-      return fields(d,['schemaVersion','master','slotCount','teacherCount','allowed','parallels','slots','limits','teacherNames','groups','days','studentIds','createdAt','createdBy'])
+      return d is map
+        && d.keys().hasOnly(['schemaVersion','master','slotCount','teacherCount','allowed','parallels','slots','limits','teacherNames','groups','days','studentIds','createdAt','createdBy','transitionStudents'])
+        && d.keys().hasAll(['schemaVersion','master','slotCount','teacherCount','allowed','parallels','slots','limits','teacherNames','groups','days','studentIds','createdAt','createdBy'])
         && d.schemaVersion == 1 && text(d.master,1,400000)
         && d.slotCount == 89 && d.teacherCount == 13
         && d.allowed is map && d.allowed.size() == 89
@@ -113,6 +135,7 @@ service cloud.firestore {
         && d.teacherNames is map && d.teacherNames.size() == 13
         && d.groups is map && d.groups.size() <= 22
         && d.studentIds is map && d.studentIds.size() == 315 && d.studentIds.values().hasOnly([true])
+        && validTransitionConfig(d)
         && d.days is map && d.days.size() == 20 && stamp(d.createdAt,d.createdBy);
     }
     function validHeadCreate(d) {
@@ -294,41 +317,65 @@ service cloud.firestore {
         && !log.keys().hasAny(['action'])
         && !exists(/databases/$(database)/documents/attendancePeriods/$(periodId(d.date,d.room,d.period)));
     }
+    function sameAttendanceIdentity(d,old) {
+      return old.size() == 0
+        || (old.studentId == d.studentId && old.date == d.date && old.period == d.period
+          && (old.room == d.room || (old.room == 0 && d.room in [1,2])));
+    }
+    function eligibleABAttendance(d,old) {
+      return config().groups.get(d.date+'-'+string(d.room),{}).get(d.studentId,false) == true
+        || (old.size() > 0 && old.room == d.room)
+        || additionalStudent(d.date,d.room,d.studentId);
+    }
+    function individualAttendance(d,old,log) {
+      return knownStudent(d.studentId) && d.status in ['present','absent','unrecorded']
+        && log.studentId == d.studentId && log.firstStudentId == d.studentId
+        && log.action in ['save','reset']
+        && ((d.room == 0 && (transitionStudent(d.studentId)
+              || (!plannedStudent(d.date,d.studentId) && additionalRoom(d.date,d.studentId) == 0)))
+          || (d.room in [1,2] && !transitionStudent(d.studentId) && eligibleABAttendance(d,old)))
+        && modernAttendance(d,old,log);
+    }
     function validAttendance(d,id,old) {
       let log=nextLog();
-      return text(d.studentId,1,10) && validPeriod(d.date,d.room,d.period)
+      return text(d.studentId,1,10) && validAttendancePeriod(d.date,d.room,d.period)
         && id == d.date+'|'+d.studentId+'|'+string(d.period)
-        && (old.size() == 0 || (old.studentId == d.studentId && attendanceScope(d,old)))
-        && (config().groups.get(d.date+'-'+string(d.room),{}).get(d.studentId,false) == true
-          || (old.size() > 0 && old.room == d.room)
-          || additionalStudent(d.date,d.room,d.studentId))
+        && sameAttendanceIdentity(d,old)
         && attendanceStatus(d.status)
         && text(d.note,0,300) && (d.status != 'unrecorded' || d.note == '')
         && stamp(d.updatedAt,d.updatedBy) && actor(d.actorName) && inBatch(d.revision)
-        && log.kind == 'attendance' && attendanceScope(d,log)
-        && (legacyAttendance(d,log) || modernAttendance(d,old,log));
+        && attendanceScope(d,log)
+        && ((log.kind == 'attendance' && d.room in [1,2] && !transitionStudent(d.studentId)
+            && eligibleABAttendance(d,old) && (legacyAttendance(d,log) || modernAttendance(d,old,log)))
+          || (log.kind == 'individual-attendance' && individualAttendance(d,old,log)));
     }
     function validPeriodMarker(d,id,old) {
       let log=nextLog();
       let recordId=d.date+'|'+d.firstStudentId+'|'+string(d.period);
       let record=getAfter(/databases/$(database)/documents/attendance/$(recordId)).data;
       return fields(d,['date','room','period','revision','count','firstStudentId','undoable','action','updatedAt','updatedBy','actorName'])
-        && validPeriod(d.date,d.room,d.period) && id == periodId(d.date,d.room,d.period)
+        && validAttendancePeriod(d.date,d.room,d.period) && id == periodId(d.date,d.room,d.period)
         && d.count is int && d.count >= 1 && d.count <= 100 && text(d.firstStudentId,1,10)
         && d.undoable is bool && d.action in ['save','reset','undo']
         && inBatch(d.revision) && stamp(d.updatedAt,d.updatedBy) && actor(d.actorName)
-        && log.kind == 'attendance' && attendanceScope(d,log) && log.action == d.action
+        && ((log.kind == 'attendance' && d.room in [1,2])
+          || (log.kind == 'individual-attendance' && d.count == 1
+            && log.studentId == d.firstStudentId && d.action in ['save','reset']))
+        && attendanceScope(d,log) && log.action == d.action
         && log.firstStudentId == d.firstStudentId && log.actorName == d.actorName
-        && record.revision == d.revision && attendanceScope(d,record)
+        && record.revision == d.revision && record.studentId == d.firstStudentId && attendanceScope(d,record)
         && record.updatedAt == d.updatedAt && record.updatedBy == d.updatedBy
         && record.actorName == d.actorName && attendanceStatus(record.previousStatus) && text(record.previousNote,0,300)
         && ((d.action in ['save','reset'] && d.undoable == true)
           || (d.action == 'undo' && d.undoable == false && old.get('undoable',false) == true
             && d.count == old.count && d.firstStudentId == old.firstStudentId));
     }
-    function validLogBase(d) {
+    function validLogStamp(d) {
       return inBatch(d.revision) && text(d.actorUid,1,128) && d.actorUid == request.auth.uid && actor(d.actorName)
-        && d.createdAt == request.time && validPeriod(d.date,d.room,d.period);
+        && d.createdAt == request.time;
+    }
+    function validLogBase(d) {
+      return validLogStamp(d) && validPeriod(d.date,d.room,d.period);
     }
     function validScheduleLog(d) {
       let slot=config().slots.get(d.assignmentId,{});
@@ -369,6 +416,20 @@ service cloud.firestore {
         && marker.firstStudentId == d.firstStudentId && marker.actorName == d.actorName
         && stamp(marker.updatedAt,marker.updatedBy);
     }
+    function validIndividualAttendanceLog(d) {
+      let recordId=d.date+'|'+d.studentId+'|'+string(d.period);
+      let record=getAfter(/databases/$(database)/documents/attendance/$(recordId)).data;
+      let marker=periodAfter(d.date,d.room,d.period);
+      return fields(d,['revision','kind','date','room','period','studentId','firstStudentId','action','actorUid','actorName','createdAt'])
+        && d.kind == 'individual-attendance' && validLogStamp(d)
+        && validAttendancePeriod(d.date,d.room,d.period) && knownStudent(d.studentId)
+        && d.firstStudentId == d.studentId && d.action in ['save','reset']
+        && record.revision == d.revision && record.studentId == d.studentId && attendanceScope(d,record)
+        && record.updatedBy == d.actorUid && record.updatedAt == d.createdAt && record.actorName == d.actorName
+        && marker.revision == d.revision && marker.count == 1 && marker.firstStudentId == d.studentId
+        && attendanceScope(d,marker) && marker.action == d.action && marker.undoable == true
+        && stamp(marker.updatedAt,marker.updatedBy) && marker.actorName == d.actorName;
+    }
     function validRosterShape(d,date) {
       let log=nextLog();
       return fields(d,['date','students','revision','updatedAt','updatedBy','actorName','lastStudentId','lastAction'])
@@ -400,7 +461,7 @@ service cloud.firestore {
       let entry=d.students.get(id,{});
       return d.lastAction == 'add' && !oldStudents.keys().hasAny([id])
         && d.students.keys().hasAll([id]) && d.students.size() == oldStudents.size()+1
-        && knownStudent(id) && !plannedStudent(d.date,id)
+        && knownStudent(id) && !transitionStudent(id) && !plannedStudent(d.date,id)
         && validRosterEntry(entry,d.date) && entry.addedRevision == d.revision
         && compatibleSavedFirst(d.date,id,string(entry.room))
         && matchingRosterLog(d,entry);
@@ -408,7 +469,7 @@ service cloud.firestore {
     function compatibleSavedRoom(date,id,period,room) {
       let path=/databases/$(database)/documents/attendance/$(date+'|'+id+'|'+string(period));
       let saved=get(path);
-      return saved == null || string(saved.data.room) == room;
+      return saved == null || saved.data.room == 0 || string(saved.data.room) == room;
     }
     function compatibleSavedFirst(date,id,room) {
       return date > '2026-12-01'
@@ -435,15 +496,15 @@ service cloud.firestore {
     function noAttendanceFirst(date,id) {
       // Split the seven-record room-lock proof with the required history
       // validator so each write remains below ten document-access calls.
-      return !exists(/databases/$(database)/documents/attendance/$(date+'|'+id+'|1'))
-        && !exists(/databases/$(database)/documents/attendance/$(date+'|'+id+'|2'))
-        && !exists(/databases/$(database)/documents/attendance/$(date+'|'+id+'|3'))
-        && !exists(/databases/$(database)/documents/attendance/$(date+'|'+id+'|4'));
+      return noABAttendance(date,id,1) && noABAttendance(date,id,2)
+        && noABAttendance(date,id,3) && noABAttendance(date,id,4);
+    }
+    function noABAttendance(date,id,period) {
+      let record=get(/databases/$(database)/documents/attendance/$(date+'|'+id+'|'+string(period)));
+      return record == null || record.data.room == 0;
     }
     function noAttendanceLast(date,id) {
-      return !exists(/databases/$(database)/documents/attendance/$(date+'|'+id+'|5'))
-        && !exists(/databases/$(database)/documents/attendance/$(date+'|'+id+'|6'))
-        && !exists(/databases/$(database)/documents/attendance/$(date+'|'+id+'|7'));
+      return noABAttendance(date,id,5) && noABAttendance(date,id,6) && noABAttendance(date,id,7);
     }
     function rosterManage(d,oldStudents) {
       let id=d.lastStudentId;
@@ -451,7 +512,7 @@ service cloud.firestore {
       let entry=d.students.get(id,{});
       return d.lastAction in ['update','cancel'] && oldStudents.keys().hasAll([id])
         && knownStudent(id) && !plannedStudent(d.date,id)
-        && ((d.lastAction == 'update' && d.students.size() == oldStudents.size()
+        && ((d.lastAction == 'update' && !transitionStudent(id) && d.students.size() == oldStudents.size()
             && validRosterEntry(entry,d.date) && entry.addedRevision == old.addedRevision
             && (entry.room == old.room || noAttendanceFirst(d.date,id)) && matchingRosterLog(d,entry))
           || (d.lastAction == 'cancel' && !d.students.keys().hasAny([id])
@@ -578,6 +639,7 @@ service cloud.firestore {
         && ((request.resource.data.kind == 'schedule' && validScheduleLog(request.resource.data))
           || (request.resource.data.kind == 'coverage' && validCoverageLog(request.resource.data))
           || (request.resource.data.kind == 'attendance' && validAttendanceLog(request.resource.data))
+          || (request.resource.data.kind == 'individual-attendance' && validIndividualAttendanceLog(request.resource.data))
           || (request.resource.data.kind == 'roster' && validRosterLog(request.resource.data))
           || (request.resource.data.kind == 'roster-batch' && validRosterBatchLog(request.resource.data)));
       allow update,delete: if false;

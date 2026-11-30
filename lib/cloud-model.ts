@@ -1,5 +1,5 @@
 import type {Timestamp} from 'firebase/firestore';
-import type {AdditionalParticipant,AttendanceRecord,AttendanceStatus,Room,SchoolState} from './types';
+import type {AdditionalParticipant,AttendanceRecord,AttendanceRoom,AttendanceStatus,Room,SchoolState} from './types';
 import {periodKey,scheduleErrors,teacherLoad} from './domain';
 import type {AttendanceUndo} from './types';
 import {INITIAL_DATA_DIGEST} from './initial-data-digest';
@@ -10,14 +10,15 @@ export interface CloudConfig<TTime=Timestamp> {
   slots:Record<string,{date:string;room:Room;period:number}>;
   limits:Record<string,{min:number;max:number}>;teacherNames:Record<string,string>;
   groups:Record<string,Record<string,boolean>>;days:Record<string,number>;studentIds:Record<string,boolean>;
+  transitionStudents?:Record<string,boolean>;
   createdAt:TTime;createdBy:string;
 }
 export interface CloudSchedule<TTime=Timestamp> {assignments:Record<string,string>;counts:Record<string,number>;revision:number;updatedAt:TTime;updatedBy:string}
 export interface CloudHead {revision:number;updatedAt:Timestamp;updatedBy:string;lastLog:string}
-export interface CloudAttendance extends Omit<AttendanceRecord,'updatedAt'|'updatedBy'|'status'> {status:AttendanceStatus|'unrecorded';room:Room;updatedAt:Timestamp;updatedBy:string;actorName:string;revision:number;previousStatus?:AttendanceStatus|'unrecorded';previousNote?:string}
-export interface CloudPeriod {date:string;room:Room;period:number;revision:number;count:number;firstStudentId:string;undoable:boolean;action:'save'|'reset'|'undo';updatedAt:Timestamp;updatedBy:string;actorName:string}
+export interface CloudAttendance extends Omit<AttendanceRecord,'updatedAt'|'updatedBy'|'status'> {status:AttendanceStatus|'unrecorded';room:AttendanceRoom;updatedAt:Timestamp;updatedBy:string;actorName:string;revision:number;previousStatus?:AttendanceStatus|'unrecorded';previousNote?:string}
+export interface CloudPeriod {date:string;room:AttendanceRoom;period:number;revision:number;count:number;firstStudentId:string;undoable:boolean;action:'save'|'reset'|'undo';updatedAt:Timestamp;updatedBy:string;actorName:string}
 export interface CloudExtraSchedule<TTime=Timestamp> {assignments:Record<string,string>;counts:Record<string,number>;revision:number;updatedAt:TTime;updatedBy:string;actorName:string}
-export interface CloudHistory {revision:number;kind:'schedule'|'coverage'|'attendance'|'roster'|'roster-batch'|'service-plan';date:string;room:Room;period:number;actorUid:string;actorName:string;createdAt:Timestamp;assignmentId?:string;fromTeacher?:string;toTeacher?:string;swapId?:string;reason?:string;firstStudentId?:string;studentId?:string;action?:'add'|'remove'|'update'|'cancel'|'save'|'reset'|'undo';endPeriod?:number;entries?:Record<string,string>}
+export interface CloudHistory {revision:number;kind:'schedule'|'coverage'|'attendance'|'individual-attendance'|'roster'|'roster-batch'|'service-plan'|'transition-plan';date:string;room:AttendanceRoom;period:number;actorUid:string;actorName:string;createdAt:Timestamp;assignmentId?:string;fromTeacher?:string;toTeacher?:string;swapId?:string;reason?:string;firstStudentId?:string;studentId?:string;action?:'add'|'remove'|'update'|'cancel'|'save'|'reset'|'undo';endPeriod?:number;entries?:Record<string,string>}
 export interface CloudRoster<TTime=Timestamp> {date:string;students:Record<string,{room:Room;startPeriod:number;endPeriod:number;addedRevision:number}>;revision:number;updatedAt:TTime;updatedBy:string;actorName:string;lastStudentId:string;lastAction:'add'|'remove'|'update'|'cancel'}
 export function rosterParticipants(rosters:CloudRoster[]):AdditionalParticipant[]{
   return rosters.flatMap(r=>Object.entries(r.students).map(([studentId,p])=>({studentId,date:r.date,room:p.room,startPeriod:p.startPeriod,endPeriod:p.endPeriod,addedRevision:p.addedRevision})));
@@ -47,7 +48,7 @@ export function buildCloudConfig<TTime>(state:SchoolState,uid:string,at:TTime):C
   const groups:CloudConfig['groups']={};for(const p of state.participants){const k=`${p.date}-${p.room}`;(groups[k]??={})[p.studentId]=true;}
   return {schemaVersion:1,master:JSON.stringify(state),slotCount:state.assignments.length,teacherCount:state.teachers.length,allowed,parallels,slots,
     limits:Object.fromEntries(state.teachers.map(t=>[t.id,{min:t.minDuties,max:t.maxDuties??state.assignments.length}])),
-    teacherNames:Object.fromEntries(state.teachers.map(t=>[t.id,t.name])),studentIds:Object.fromEntries(state.students.map(s=>[s.id,true])),groups,days:Object.fromEntries(state.days.map(d=>[d.date,d.periods])),createdAt:at,createdBy:uid};
+    teacherNames:Object.fromEntries(state.teachers.map(t=>[t.id,t.name])),studentIds:Object.fromEntries(state.students.map(s=>[s.id,true])),transitionStudents:Object.fromEntries((state.transitionStudentIds??[]).map(id=>[id,true])),groups,days:Object.fromEntries(state.days.map(d=>[d.date,d.periods])),createdAt:at,createdBy:uid};
 }
 export function cloudSchedule<TTime>(state:SchoolState,uid:string,at:TTime,revision=0):CloudSchedule<TTime>{
   const original={...state,assignments:state.assignments.filter(a=>!a.extra)};

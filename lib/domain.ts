@@ -1,4 +1,4 @@
-import type {Assignment,AttendanceRecord,AttendanceStatus,Participant,Room,SchoolDay,SchoolState,Student} from './types';
+import type {Assignment,AttendanceRecord,AttendanceRoom,AttendanceStatus,Participant,Room,SchoolDay,SchoolState,Student} from './types';
 
 export const STATUS = {
   present:{label:'출석',short:'출석',tone:'present'},late:{label:'지각',short:'지각',tone:'late'},
@@ -7,9 +7,17 @@ export const STATUS = {
 } as const;
 export const statusOptions=Object.keys(STATUS) as AttendanceStatus[];
 export const recordKey=(date:string,studentId:string,period:number)=>`${date}|${studentId}|${period}`;
-export const periodKey=(date:string,room:Room,period:number)=>`${date}|${room}|${period}`;
+export const periodKey=(date:string,room:AttendanceRoom,period:number)=>`${date}|${room}|${period}`;
 export const slotKey=(date:string,room:Room,period:number)=>`${date}-${room}-${period}`;
-export const roomLabel=(room:Room)=>room===1?'A반':'B반';
+export const roomLabel=(room:AttendanceRoom)=>room===0?'원반':room===1?'A반':'B반';
+export const isTransitionStudent=(state:SchoolState,studentId:string)=>(state.transitionStudentIds??[]).includes(studentId);
+export function individualAttendanceRoom(state:SchoolState,studentId:string,date:string,period:number,recordRoom?:Room):AttendanceRoom{
+  if(isTransitionStudent(state,studentId))return 0;
+  const participant=dayParticipants(state,date).find(p=>p.studentId===studentId&&!p.historical);
+  if(participant)return participant.room;
+  const saved=getRecord(state,studentId,date,period);
+  return saved?.room===1||saved?.room===2?saved.room:recordRoom??0;
+}
 export function schoolDate(date:string,long=false){
   const [,m,d]=date.split('-').map(Number);return long?`${m}월 ${d}일`:`${m}/${d}`;
 }
@@ -35,14 +43,18 @@ export function schoolWeeks(days:SchoolDay[]){
   return [...groups].map(([id,days])=>({id,days}));
 }
 export function dayParticipants(state:SchoolState,date:string):Participant[]{
-  const active:Participant[]=[...state.participants.filter(p=>p.date===date),...(state.additionalParticipants??[]).filter(p=>p.date===date).map(p=>({studentId:p.studentId,date:p.date,room:p.room,startPeriod:p.startPeriod,leavePeriod:p.endPeriod+1}))];
+  const active:Participant[]=[...state.participants.filter(p=>p.date===date&&!isTransitionStudent(state,p.studentId)),...(state.additionalParticipants??[]).filter(p=>p.date===date&&!isTransitionStudent(state,p.studentId)).map(p=>({studentId:p.studentId,date:p.date,room:p.room,startPeriod:p.startPeriod,leavePeriod:p.endPeriod+1}))];
   const known=new Set(active.map(p=>p.studentId));
-  for(const record of Object.values(state.attendance))if(record.date===date&&record.room&&!known.has(record.studentId)){
+  for(const record of Object.values(state.attendance))if(record.date===date&&(record.room===1||record.room===2)&&!isTransitionStudent(state,record.studentId)&&!known.has(record.studentId)){
     active.push({studentId:record.studentId,date,room:record.room,startPeriod:1,leavePeriod:1,historical:true});known.add(record.studentId);
   }
   return active;
 }
 export function expectedStatus(state:SchoolState,studentId:string,date:string,period:number):'present'|'experience'{
+  if(isTransitionStudent(state,studentId)){
+    const plan=state.transitionParticipants?.find(p=>p.studentId===studentId&&p.date===date);
+    return plan&&period>=plan.startPeriod&&period<=plan.endPeriod?'present':'experience';
+  }
   const p=dayParticipants(state,date).find(x=>x.studentId===studentId);
   return p&&period>=(p.startPeriod??1)&&(!p.leavePeriod||period<p.leavePeriod)?'present':'experience';
 }
@@ -50,7 +62,7 @@ export function getRecord(state:SchoolState,studentId:string,date:string,period:
   return state.attendance[recordKey(date,studentId,period)];
 }
 export function roomRoster(state:SchoolState,date:string,room:Room,period?:number):Student[]{
-  const ids=new Set(dayParticipants(state,date).filter(p=>p.room===room&&(!p.historical||period===undefined||!!getRecord(state,p.studentId,date,period))).map(p=>p.studentId));
+  const ids=new Set(dayParticipants(state,date).filter(p=>p.room===room&&(!p.historical||period===undefined||getRecord(state,p.studentId,date,period)?.room===room)).map(p=>p.studentId));
   return state.students.filter(s=>ids.has(s.id)).sort((a,b)=>a.classNo-b.classNo||a.number-b.number);
 }
 export function expectedCount(state:SchoolState,date:string,room:Room,period:number){

@@ -214,3 +214,4 @@ assert.deepEqual(serviceFixture,serviceBefore,'Service hints must not rewrite pl
 const serviceRoundTrip=cloud.stateWithSchedule(cloud.buildCloudConfig(serviceFixture,'test',null),cloud.cloudSchedule(serviceFixture,'test',null));
 assert.deepEqual(serviceRoundTrip.schoolService,serviceFixture.schoolService);
 console.log(JSON.stringify({schoolService:'passed',checks:['inclusive date boundaries','non-operating dates','legacy data','unmodified plans and attendance saves','no automatic attendance','private plan round trip']}));
+await import('./test-original-attendance.mjs');

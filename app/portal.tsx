@@ -1,19 +1,20 @@
 'use client';
 import {useCallback,useEffect,useRef,useState} from 'react';
-import {Calendar,ClipboardList,School,History,RefreshCw,Check,AlertCircle,X,Loader2} from 'lucide-react';
+import {Calendar,ClipboardList,School,UsersRound,History,RefreshCw,Check,AlertCircle,X,Loader2} from 'lucide-react';
 import type {Assignment,AttendanceChange,Room,Snapshot} from '../lib/types';
 import {defaultSchoolDate,periodKey,roomLabel,roomRoster,schoolDate,slotKey} from '../lib/domain';
 import {attendanceChanges,attendanceResetChanges} from '../lib/attendance-form';
 import {CoverageEditor,ScheduleEditor,ScheduleView,type CoverageMutation,type ScheduleMutation} from './components/schedule';
 import {AttendanceView,type Drafts} from './components/attendance';
 import {OriginalView} from './components/original';
+import {IndividualAttendanceEditor,type IndividualAttendanceMutation,type IndividualAttendanceSelection} from './components/individual-attendance';
 import {AddStudentModal,type RosterMutation} from './components/add-student';
 import {RosterManager,type RosterManageMutation} from './components/roster-manager';
 import {TeacherDutyRules} from './components/teacher-duty-rules';
 import {Loading,Modal,formatSaved} from './components/ui';
 import {ServiceHeader,ServiceFooter,Breadcrumb} from './components/service-layout';
 
-type View='schedule'|'attendance'|'original';
+type View='schedule'|'attendance'|'original'|'transition';
 type Toast={message:string;error?:boolean;action?:{label:string;run:()=>void}};
 type AttendanceContext={date:string;room:Room;period:number};
 type AttendanceReset=AttendanceContext&{mode:'reset'|'undo';baseRevision:number;changes:AttendanceChange[];undoRevision?:number;count:number};
@@ -21,7 +22,8 @@ const contextLabel=({date,room,period}:AttendanceContext)=>`${schoolDate(date)} 
 class RequestError extends Error {constructor(public status:number,message:string){super(message);}}
 const views=[{id:'schedule' as View,label:'교사 임장',icon:Calendar,title:'교사 임장 시간표'},
   {id:'attendance' as View,label:'교시별 출석',icon:ClipboardList,title:'교시별 출석 기록'},
-  {id:'original' as View,label:'원반별 출석부',icon:School,title:'원반별 출석부'}];
+  {id:'original' as View,label:'원반별 출석부',icon:School,title:'원반별 출석부'},
+  {id:'transition' as View,label:'전환3반 출석부',icon:UsersRound,title:'전환3반 출석부'}];
 
 export default function Portal({displayName,request,onSignOut,onManage}:{displayName:string;request:(path:string,init?:RequestInit)=>Promise<Response>;onSignOut:()=>void;onManage?:()=>void}){
   const [snapshot,setSnapshot]=useState<Snapshot|null>(null),[loadError,setLoadError]=useState('');
@@ -30,11 +32,12 @@ export default function Portal({displayName,request,onSignOut,onManage}:{display
   const [room,setRoom]=useState<Room>(1),[period,setPeriod]=useState(1),[classNo,setClassNo]=useState(1);
   const attendanceContext=useRef({date,room,period});attendanceContext.current={date,room,period};
   const [teacher,setTeacher]=useState('all'),[scope,setScope]=useState<'week'|'day'>('week');
-  const [attendanceSearch,setAttendanceSearch]=useState(''),[originalSearch,setOriginalSearch]=useState('');
+  const [attendanceSearch,setAttendanceSearch]=useState(''),[originalSearch,setOriginalSearch]=useState(''),[transitionSearch,setTransitionSearch]=useState('');
   const [drafts,setDrafts]=useState<Drafts>({}),[saving,setSaving]=useState(false),[refreshing,setRefreshing]=useState(false);
   const [edit,setEdit]=useState<Assignment|null>(null),[rules,setRules]=useState(false),[history,setHistory]=useState(false);
   const [addingStudent,setAddingStudent]=useState(false),[managingRoster,setManagingRoster]=useState(false),[addInitialStudentId,setAddInitialStudentId]=useState('');
   const [attendanceReset,setAttendanceReset]=useState<AttendanceReset|null>(null),[resetError,setResetError]=useState('');
+  const [recordEdit,setRecordEdit]=useState<IndividualAttendanceSelection|null>(null);
   const [pendingNav,setPendingNav]=useState<(()=>void)|null>(null),[toast,setToast]=useState<Toast|null>(null);
   const dirty=Object.keys(drafts).length>0;
   const attendanceNeedsSave=!!snapshot&&view==='attendance'&&attendanceChanges(snapshot.state,date,room,period,drafts).length>0;
@@ -47,10 +50,10 @@ export default function Portal({displayName,request,onSignOut,onManage}:{display
   },[request]);
   useEffect(()=>{load().catch(e=>setLoadError(e.message));},[load]);
   useEffect(()=>{
-    if(dirty||edit||saving||addingStudent||managingRoster||attendanceReset)return;
+    if(dirty||edit||recordEdit||saving||addingStudent||managingRoster||attendanceReset)return;
     const update=()=>load().catch(()=>undefined);const timer=setInterval(update,45000);
     window.addEventListener('focus',update);window.addEventListener('school:updated',update);return()=>{clearInterval(timer);window.removeEventListener('focus',update);window.removeEventListener('school:updated',update);};
-  },[load,dirty,edit,saving,addingStudent,managingRoster,attendanceReset]);
+  },[load,dirty,edit,recordEdit,saving,addingStudent,managingRoster,attendanceReset]);
   useEffect(()=>{if(!toast)return;const timer=setTimeout(()=>setToast(null),toast.action?12000:7000);return()=>clearTimeout(timer);},[toast]);
   const guard=(action:()=>void)=>{if(saving)return;if(dirty)setPendingNav(()=>action);else action();};
   const changeDate=(next:string)=>guard(()=>{setDate(next);if(next>'2026-12-01')setRoom(1);setPeriod(p=>Math.min(p,snapshot?.state.days.find(d=>d.date===next)?.periods??6));setAttendanceSearch('');});
@@ -59,7 +62,7 @@ export default function Portal({displayName,request,onSignOut,onManage}:{display
     const response=await request('/api/mutate',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(payload)});
     const json=await response.json()as Snapshot&{error?:string};
     if(!response.ok){
-      if(response.status===409){await load();setEdit(null);}
+      if(response.status===409){await load();setEdit(null);setRecordEdit(null);}
       throw new RequestError(response.status,json.error??'저장하지 못했습니다.');
     }
     setSnapshot(json);return json as Snapshot;
@@ -94,6 +97,14 @@ export default function Portal({displayName,request,onSignOut,onManage}:{display
       const result=await mutate({kind:'attendance',action:'save',...context,changes,baseRevision:snapshot.revision});clearContextDrafts(context);
       setToast({message:`${contextLabel(context)} ${changes.length}명의 기록을 저장했습니다.`,action:{label:'저장 취소',run:()=>{void beginAttendanceUndo(context,result.revision);}}});
     }catch(e){setToast({message:e instanceof Error?e.message:'저장하지 못했습니다.',error:true});}finally{setSaving(false);}
+  };
+  const saveIndividualAttendance=async(payload:IndividualAttendanceMutation)=>{
+    if(!snapshot||saving)return;setSaving(true);
+    try{
+      const student=snapshot.state.students.find(s=>s.id===payload.studentId);
+      await mutate({...payload});setRecordEdit(null);
+      setToast({message:`${schoolDate(payload.date)} ${student?.name??''} ${payload.period}교시 ${payload.status===null?'기록을 미기록으로 되돌렸습니다.':'출결을 저장했습니다.'}`});
+    }catch(e){if(e instanceof RequestError&&e.status===409)setToast({message:e.message,error:true});throw e;}finally{setSaving(false);}
   };
   const beginAttendanceReset=()=>{
     if(!snapshot||saving)return;
@@ -137,17 +148,19 @@ export default function Portal({displayName,request,onSignOut,onManage}:{display
   const selected=views.find(v=>v.id===view)!;
   return <div className={`app-shell ${dirty||attendanceNeedsSave?'has-drafts':''}`}>
     <ServiceHeader displayName={displayName} busy={saving} onHome={()=>guard(()=>setView('schedule'))} onRules={()=>setRules(true)} onSignOut={()=>guard(onSignOut)}>
-      <nav className="service-navigation" aria-label="운영 메뉴"><div className="service-inner">{views.map(v=><button key={v.id} disabled={saving} className={view===v.id?'active':''} aria-current={view===v.id?'page':undefined} onClick={()=>guard(()=>setView(v.id))}><v.icon size={21}/>{v.label}</button>)}</div></nav>
+      <nav className="service-navigation" aria-label="운영 메뉴"><div className="service-inner">{views.map(v=><button key={v.id} disabled={saving} className={view===v.id?'active':''} aria-current={view===v.id?'page':undefined} onClick={()=>guard(()=>setView(v.id))}><v.icon size={21}/><span>{v.label}</span></button>)}</div></nav>
     </ServiceHeader>
     <main id="main-content" className="main-content" tabIndex={-1} aria-busy={saving}><Breadcrumb current={selected.title} onHome={()=>guard(()=>setView('schedule'))}/><header className="page-heading"><div><span className="eyebrow">체험학습 운영</span><h1>{selected.title}</h1></div><div className="heading-actions">{snapshot&&<span className={`saved-status ${attendanceNeedsSave?'pending':''}`} role="status">{saving?<><Loader2 size={14} className="spin"/>처리 중</>:attendanceNeedsSave?'저장 전':<><Check size={14}/>저장됨<small>{formatSaved(snapshot.updatedAt)}</small></>}</span>}<button className="icon-button bordered" aria-label="최신 내용 새로고침" disabled={refreshing||saving} onClick={refresh}><RefreshCw size={17} className={refreshing?'spin':''}/></button><button className="button secondary compact" disabled={saving} onClick={()=>setHistory(true)}><History size={16}/>변경 내역</button></div></header>
       {!snapshot?loadError?<section className="panel error-panel"><AlertCircle size={28}/><h2>운영 자료를 불러오지 못했습니다</h2><p>{loadError}</p><button className="button primary" onClick={()=>{setLoadError('');load().catch(e=>setLoadError(e.message));}}>다시 불러오기</button>{loadError.includes('로그인')&&<a href="/signin-with-chatgpt?return_to=%2F" target="_top">로그인하기</a>}</section>:<Loading/>:<>
         {view==='schedule'&&<ScheduleView snapshot={snapshot} date={date} onDate={changeDate} teacher={teacher} onTeacher={setTeacher} scope={scope} onScope={setScope} onEdit={a=>{if(!saving)setEdit(a);}} busy={saving}/>}
         {view==='attendance'&&<AttendanceView snapshot={snapshot} date={date} room={room} period={period} onDate={changeDate} onRoom={r=>guard(()=>{setRoom(r);setAttendanceSearch('');})} onPeriod={p=>guard(()=>setPeriod(p))} drafts={drafts} onDrafts={setDrafts} onSave={saveAttendance} onAddStudent={()=>{setAddInitialStudentId('');setAddingStudent(true);}} onManageRoster={()=>setManagingRoster(true)} onReset={beginAttendanceReset} onUndo={()=>{void beginAttendanceUndo({date,room,period});}} saving={saving} search={attendanceSearch} onSearch={setAttendanceSearch}/>}
-        {view==='original'&&<OriginalView snapshot={snapshot} date={date} onDate={changeDate} classNo={classNo} onClass={setClassNo} search={originalSearch} onSearch={setOriginalSearch} busy={saving} onOpenRecord={(d,r,p)=>guard(()=>{setDate(d);setRoom(r);setPeriod(p);setAttendanceSearch('');setView('attendance');})}/>}
+        {view==='original'&&<OriginalView snapshot={snapshot} date={date} onDate={changeDate} classNo={classNo} onClass={setClassNo} search={originalSearch} onSearch={setOriginalSearch} busy={saving} onEditRecord={selection=>guard(()=>setRecordEdit(selection))}/>}
+        {view==='transition'&&<OriginalView snapshot={snapshot} date={date} onDate={changeDate} classNo={0} onClass={setClassNo} search={transitionSearch} onSearch={setTransitionSearch} busy={saving} transition onEditRecord={selection=>guard(()=>setRecordEdit(selection))}/>}
       </>}
 
     </main>
     <ServiceFooter/>
+    {recordEdit&&snapshot&&<IndividualAttendanceEditor key={`${recordEdit.date}|${recordEdit.studentId}|${recordEdit.period}`} snapshot={snapshot} selection={recordEdit} onClose={()=>{if(!saving)setRecordEdit(null);}} onSave={saveIndividualAttendance}/>}
 
     {edit&&snapshot&&(edit.extra?<CoverageEditor snapshot={snapshot} source={edit} onClose={()=>{if(!saving)setEdit(null);}} onSave={saveSchedule}/>:<ScheduleEditor snapshot={snapshot} assignmentId={edit.id} onClose={()=>{if(!saving)setEdit(null);}} onSave={saveSchedule}/>)}
     {addingStudent&&snapshot&&<AddStudentModal snapshot={snapshot} date={date} room={room} period={period} initialStudentId={addInitialStudentId} onClose={()=>{if(!saving)setAddingStudent(false);}} onSave={saveRoster}/>}

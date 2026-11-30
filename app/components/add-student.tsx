@@ -1,7 +1,7 @@
 import {useMemo,useState} from 'react';
 import {Loader2,Search,UserPlus,X} from 'lucide-react';
 import type {Room,RosterDateEntry,SchoolDay,Snapshot} from '../../lib/types';
-import {dayParticipants,roomLabel,schoolDate} from '../../lib/domain';
+import {dayParticipants,isTransitionStudent,roomLabel,schoolDate} from '../../lib/domain';
 import {CalendarGrid,EmptyState,Modal} from './ui';
 
 export interface RosterMutation {kind:'roster-batch';action:'add'|'remove';studentId:string;entries:RosterDateEntry[];baseRevision:number}
@@ -12,7 +12,7 @@ export function AddStudentModal({snapshot,date,room,period,initialStudentId='',o
   const [ranges,setRanges]=useState<Record<string,{startPeriod:number;endPeriod:number}>>({[date]:{startPeriod:period,endPeriod:state.days.find(d=>d.date===date)!.periods}});
   const [saving,setSaving]=useState(false),[error,setError]=useState('');
   const registered=useMemo(()=>new Map(state.days.map(d=>[d.date,new Set(dayParticipants(state,d.date).filter(p=>!p.historical).map(p=>p.studentId))])),[state]);
-  const candidates=state.students.filter(s=>(classNo===0||s.classNo===classNo)&&`${s.classNo}반 ${s.number}번 ${s.name} ${s.originalName}`.toLowerCase().includes(search.trim().toLowerCase())).sort((a,b)=>a.classNo-b.classNo||a.number-b.number);
+  const candidates=state.students.filter(s=>!isTransitionStudent(state,s.id)&&(classNo===0||s.classNo===classNo)&&`${s.classNo}반 ${s.number}번 ${s.name} ${s.originalName}`.toLowerCase().includes(search.trim().toLowerCase())).sort((a,b)=>a.classNo-b.classNo||a.number-b.number);
   const student=state.students.find(s=>s.id===selected),selectedDays=state.days.filter(d=>dates.includes(d.date));
   const rangeFor=(day:SchoolDay)=>ranges[day.date]??{startPeriod:Math.min(period,day.periods),endPeriod:day.periods};
   const roomFor=(day:SchoolDay):Room=>day.date>'2026-12-01'?1:snapshot.attendanceLocks?.[`${day.date}|${selected}`]??room;

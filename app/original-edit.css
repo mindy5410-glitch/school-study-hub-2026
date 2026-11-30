@@ -1,0 +1,21 @@
+.room-tag.room-transition{background:#f0edff;color:#5941a0;border-color:#dcd3f4}
+.original-record-edit{display:inline-flex;align-items:center;justify-content:center;gap:4px;min-height:40px;min-width:72px}
+.original-record-edit>svg{color:#667b96;flex-shrink:0}
+.original-record-edit:focus-visible{outline:3px solid #256ef4;outline-offset:2px}
+.individual-student{display:flex;align-items:center;flex-wrap:wrap;gap:10px}
+.individual-student strong{font-size:20px;line-height:1.5}
+.individual-context{font-size:18px;font-weight:600;margin:10px 0 8px}
+.individual-plan{font-size:14px;color:#596575;line-height:1.7;margin:8px 0 14px}
+.individual-plan>span{display:inline-block;margin-left:14px}
+.individual-status{display:grid;grid-template-columns:1fr 1fr;gap:12px;margin:20px 0}
+.individual-status button{min-height:54px;border:1px solid #8996a7;border-radius:6px;background:#fff;font-size:18px;font-weight:700;color:#46536a}
+.individual-status .selected.present{border:2px solid #135ac4;background:#eaf2ff;color:#084baf}
+.individual-status .selected.absent{border:2px solid #b63d3d;background:#fff1f0;color:#a12222}
+.individual-note{display:flex;flex-direction:column;gap:8px;margin:16px 0}
+.individual-note>span{font-size:16px;font-weight:600}
+.individual-note textarea{width:100%;resize:vertical;min-height:90px;border:1px solid #8996a7;border-radius:6px;padding:10px 12px;font:inherit;font-size:16px;line-height:1.6;color:#25354a}
+.individual-note textarea:disabled{background:#f1f3f5;color:#747c86}
+.individual-reset{display:inline-flex;align-items:center;gap:7px;min-height:42px;border:0;background:transparent;color:#4d5b6c;font-size:14px;padding:6px 0;text-decoration:underline;text-underline-offset:4px}
+.individual-attendance-modal .modal-actions{margin-top:12px}
+.service-navigation button>span{line-height:1.45;white-space:normal;word-break:keep-all}
+@media(max-width:767px){.service-navigation button,.service-navigation button:first-child{min-width:0;min-height:68px;padding-left:6px;padding-right:6px;gap:4px}.service-navigation button>svg{display:none}.service-navigation button>span{font-size:14px}.individual-attendance-modal{padding:20px}.individual-student strong{font-size:18px}.individual-plan>span{display:block;margin-left:0}.original-record-edit{min-height:42px}}

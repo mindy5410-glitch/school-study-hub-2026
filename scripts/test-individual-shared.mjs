@@ -1,0 +1,107 @@
+// Real SDK / two-client regression against a local demo Enterprise emulator.
+// Every school record and identity is synthetic; no production configuration.
+import assert from 'node:assert/strict';
+import fs from 'node:fs/promises';
+import path from 'node:path';
+import {pathToFileURL} from 'node:url';
+import ts from 'typescript';
+import {initializeTestEnvironment} from '@firebase/rules-unit-testing';
+import {doc,getDoc,writeBatch,serverTimestamp,setLogLevel} from 'firebase/firestore';
+import {makeFixture} from './synthetic-fixture.mjs';
+
+const out=path.resolve('.sites-runtime/test-individual-compiled/lib');await fs.mkdir(out,{recursive:true});
+for(const name of ['domain','attendance-form','mutations','initial-data-digest','cloud-model','firebase-runtime','shared-client','teacher-access']){
+  const source=await fs.readFile(`lib/${name}.ts`,'utf8');
+  const compiled=ts.transpileModule(source,{compilerOptions:{module:ts.ModuleKind.ESNext,target:ts.ScriptTarget.ES2022}}).outputText.replace(/from '(\.\/[^']+)'/g,"from '$1.mjs'");
+  await fs.writeFile(path.join(out,name+'.mjs'),compiled);
+}
+const load=name=>import(pathToFileURL(path.join(out,name+'.mjs')).href);
+const domain=await load('domain'),cloud=await load('cloud-model'),{createSharedClient}=await load('shared-client');
+globalThis.window={dispatchEvent(){}};setLogLevel('silent');
+const rules=(await fs.readFile('rules/school.rules.template','utf8')).replaceAll('__OWNER_UID__','owner-test').replaceAll('__SHARED_UID__','shared-test');
+const projectId='demo-individual-sdk-'+Date.now(),port=Number(process.env.FIRESTORE_EMULATOR_HOST?.split(':').pop()??process.env.RULES_TEST_PORT??8281);
+const env=await initializeTestEnvironment({projectId,firestore:{host:'127.0.0.1',port,rules}});
+const owner=env.authenticatedContext('owner-test',{email:'owner@example.test',email_verified:true,firebase:{sign_in_provider:'google.com'}}).firestore();
+const passwordToken={auth_time:100,firebase:{sign_in_provider:'password'}},shared=env.authenticatedContext('shared-test',passwordToken).firestore();
+const state=makeFixture(domain),date=state.days[0].date;
+const unused=state.students.filter(s=>!state.participants.some(p=>p.studentId===s.id)).map(s=>s.id);
+const planned=state.participants.filter(p=>p.date===date&&p.room===1).map(p=>p.studentId);
+const transitionIds=[planned[0],unused[0]],plain=unused[1],staticId=planned.find(id=>!transitionIds.includes(id));
+const oldPlans=state.participants.filter(p=>transitionIds.includes(p.studentId)).map(p=>({studentId:p.studentId,date:p.date,startPeriod:p.startPeriod??1,endPeriod:(p.leavePeriod??(state.days.find(d=>d.date===p.date).periods+1))-1}));
+state.transitionStudentIds=transitionIds;state.transitionParticipants=structuredClone(oldPlans);
+state.participants=state.participants.filter(p=>!transitionIds.includes(p.studentId));
+const syntheticToken='e30.'+Buffer.from(JSON.stringify({auth_time:100,iat:100,exp:4102444800,firebase:{sign_in_provider:'password'}})).toString('base64url')+'.synthetic';
+const ownerUser={uid:'owner-test',email:'owner@example.test'},sharedUser={uid:'shared-test',email:'shared@example.test',emailVerified:false,providerData:[{providerId:'password'}],getIdToken:async()=>syntheticToken};
+const clients=[];let first,second,checks=0;
+const read=async p=>(await getDoc(doc(owner,p))).data();
+async function snapshot(client){const r=await client.request('/api/state');assert.equal(r.status,200,await r.clone().text());return r.json()}
+async function waitRevision(client,revision){const until=Date.now()+12000;while(Date.now()<until){if(client.snapshot()?.revision>=revision)return client.snapshot();await new Promise(r=>setTimeout(r,25))}throw Error('Missing shared revision '+revision)}
+async function post(client,body,expected=200){const s=await snapshot(client);const r=await client.request('/api/mutate',{method:'POST',body:JSON.stringify({baseRevision:s.revision,...body})});assert.equal(r.status,expected,await r.clone().text());return r}
+async function sync(r){const s=await r.json();await Promise.all(clients.map(c=>waitRevision(c,s.revision)));return s}
+const cell=(studentId,room,period,status,note='')=>({kind:'individual-attendance',date,studentId,room,period,status,note});
+async function ok(label,fn){await fn();checks++;console.log('PASS '+label)}
+try{
+  await ok('bootstrap synthetic transition master and two real clients',async()=>{
+    const at=serverTimestamp(),batch=writeBatch(owner);
+    batch.set(doc(owner,'school/config'),cloud.buildCloudConfig(state,'owner-test',at));batch.set(doc(owner,'school/schedule'),cloud.cloudSchedule(state,'owner-test',at));
+    batch.set(doc(owner,'school/live'),{revision:0,updatedAt:at,updatedBy:'owner-test',lastLog:''});
+    batch.set(doc(owner,'security/shared'),{enabled:true,validAfter:0,updatedAt:at,updatedBy:'owner-test'});await batch.commit();
+    first=createSharedClient(owner,{currentUser:ownerUser},ownerUser,'관리자',true,()=>{});
+    second=createSharedClient(shared,{currentUser:sharedUser},sharedUser,'공용 접속',false,()=>{});clients.push(first,second);
+    for(const c of clients){const s=await snapshot(c);assert.equal(s.revision,0);assert.deepEqual(s.state.transitionParticipants,oldPlans);for(const id of transitionIds)for(const room of [1,2])assert.ok(!domain.roomRoster(s.state,date,room).some(p=>p.id===id))}
+    assert.equal(domain.expectedStatus(state,planned[0],date,1),'present');assert.equal(domain.expectedStatus(state,planned[0],date,5),'experience');
+  });
+  await ok('nonmember original cell writes room0 and broadcasts without A/B enrolment',async()=>{
+    const s=await sync(await post(first,cell(plain,0,1,'present','synthetic original note')));
+    for(const c of clients){const n=c.snapshot().state;assert.equal(domain.getRecord(n,plain,date,1).status,'present');for(const room of [1,2])assert.ok(!domain.roomRoster(n,date,room).some(p=>p.id===plain))}
+    const raw=await read(`attendance/${date}|${plain}|1`),marker=await read(`attendancePeriods/${date}|0|1`),head=await read('school/live'),log=await read('history/'+head.lastLog);
+    assert.equal(raw.room,0);assert.equal(raw.previousStatus,'unrecorded');assert.equal(marker.count,1);assert.equal(log.kind,'individual-attendance');assert.equal(log.studentId,plain);assert.equal(log.firstStudentId,plain);assert.equal(s.attendanceLocks[`${date}|${plain}`],undefined);
+  });
+  await ok('original A/B cell uses the same attendance source and period marker',async()=>{
+    await sync(await post(second,{kind:'attendance',date,room:1,period:2,changes:[{studentId:staticId,status:'present',note:'synthetic A/B note'}]}));
+    const s=await sync(await post(first,cell(staticId,1,2,'absent','synthetic original correction')));
+    for(const c of clients){const n=c.snapshot().state;assert.ok(domain.roomRoster(n,date,1,2).some(p=>p.id===staticId));assert.equal(domain.getRecord(n,staticId,date,2).status,'absent')}
+    const key=domain.periodKey(date,1,2),raw=await read(`attendance/${date}|${staticId}|2`);assert.equal(raw.previousStatus,'present');assert.equal(raw.previousNote,'synthetic A/B note');assert.equal(s.attendanceUndo[key].changes.length,1);
+    await sync(await post(second,{kind:'attendance-undo',date,room:1,period:2,undoRevision:s.attendanceUndo[key].revision}));
+    assert.equal(domain.getRecord(first.snapshot().state,staticId,date,2).status,'present');
+  });
+  await ok('transition cell uses room0 and preserves old field-trip plan',async()=>{
+    await sync(await post(second,cell(planned[0],0,5,'present','synthetic transition attendance')));
+    for(const c of clients){const n=c.snapshot().state;assert.equal(domain.getRecord(n,planned[0],date,5).room,0);assert.deepEqual(n.transitionParticipants,oldPlans);for(const room of [1,2])assert.ok(!domain.roomRoster(n,date,room,5).some(p=>p.id===planned[0]))}
+    await post(first,cell(planned[0],1,5,'absent'),409);
+    const current=await snapshot(first),r=await first.request('/api/mutate',{method:'POST',body:JSON.stringify({kind:'roster',action:'add',date,room:1,studentId:unused[0],startPeriod:1,endPeriod:6,baseRevision:current.revision})});assert.ok([400,422].includes(r.status),await r.text());
+  });
+  await ok('room0 reset retains raw capture and does not create A/B locks',async()=>{
+    await sync(await post(second,cell(plain,0,1,null)));
+    const key=domain.recordKey(date,plain,1),raw=await read('attendance/'+key);assert.equal(raw.status,'unrecorded');assert.equal(raw.previousStatus,'present');
+    for(const c of clients){const s=c.snapshot();assert.equal(domain.getRecord(s.state,plain,date,1),undefined);assert.equal(s.attendanceRecordRooms[key],undefined);assert.equal(s.attendanceLocks[`${date}|${plain}`],undefined)}
+  });
+  await ok('a later A/B enrolment rehomes individual room0 facts through both save paths',async()=>{
+    await sync(await post(first,cell(plain,0,3,'present','synthetic before enrolment')));
+    await sync(await post(second,{kind:'roster',action:'add',date,room:2,studentId:plain,startPeriod:1,endPeriod:6}));
+    await sync(await post(first,cell(plain,2,3,'absent','synthetic after enrolment')));
+    await sync(await post(second,{kind:'attendance',date,room:2,period:1,changes:[{studentId:plain,status:'present',note:'synthetic batch rehome'}]}));
+    assert.equal((await read(`attendance/${date}|${plain}|3`)).room,2);assert.equal((await read(`attendance/${date}|${plain}|3`)).previousStatus,'present');assert.equal((await read(`attendance/${date}|${plain}|1`)).room,2);
+    await post(first,cell(plain,0,4,'present'),409);
+  });
+  await ok('cancelled original cells preserve historical A/B rooms including tombstones after reload',async()=>{
+    await sync(await post(second,{kind:'roster-manage',action:'remove',date,room:2,studentId:plain,startPeriod:1,endPeriod:6}));
+    await sync(await post(first,cell(plain,2,3,null)));
+    const key=domain.recordKey(date,plain,3);for(const c of clients)assert.equal(c.snapshot().attendanceRecordRooms[key],2);
+    const anotherDb=env.authenticatedContext('shared-test',passwordToken).firestore(),loaded=createSharedClient(anotherDb,{currentUser:sharedUser},sharedUser,'공용 접속',false,()=>{});clients.push(loaded);
+    const s=await snapshot(loaded);assert.equal(domain.individualAttendanceRoom(s.state,plain,date,3,s.attendanceRecordRooms[key]),2);
+    await sync(await post(loaded,cell(plain,2,3,'absent','synthetic historical correction')));
+    assert.equal((await read('attendance/'+key)).previousStatus,'unrecorded');
+  });
+  await ok('new inactive period uses0 and never appears as a historical A/B period',async()=>{
+    await sync(await post(second,cell(plain,0,4,'present','synthetic new original period')));
+    for(const c of clients){const s=c.snapshot();assert.equal(domain.getRecord(s.state,plain,date,4).room,0);assert.ok(!domain.roomRoster(s.state,date,2,4).some(p=>p.id===plain));assert.equal(domain.individualAttendanceRoom(s.state,plain,date,4,s.attendanceRecordRooms[domain.recordKey(date,plain,4)]),0)}
+  });
+  await ok('concurrent original-cell saves preserve one commit and return409 to the other',async()=>{
+    const s=await snapshot(first);await waitRevision(second,s.revision);
+    const bodies=[{...cell(unused[0],0,2,'present'),baseRevision:s.revision},{...cell(unused[0],0,2,'absent'),baseRevision:s.revision}];
+    const responses=await Promise.all([first,second].map((c,i)=>c.request('/api/mutate',{method:'POST',body:JSON.stringify(bodies[i])})));assert.deepEqual(responses.map(r=>r.status).sort(),[200,409]);
+    await Promise.all([waitRevision(first,s.revision+1),waitRevision(second,s.revision+1)]);assert.deepEqual(first.snapshot().state.attendance,second.snapshot().state.attendance);
+  });
+  console.log(JSON.stringify({individualSdkGroups:checks,passed:true,fixture:'fully synthetic',productionWrites:0}));
+}finally{for(const client of clients)client.dispose();await env.cleanup()}

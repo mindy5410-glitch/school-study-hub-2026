@@ -35,6 +35,14 @@ jobs:
         run: npx --yes firebase-tools@15.36.0 emulators:exec --project demo-school-hub --only firestore --config firebase.emulator.json "node scripts/test-rules-six.mjs"
         env:
           RULES_TEST_PORT: 8180
+      - name: Verify individual attendance and transition permissions
+        run: npx --yes firebase-tools@15.36.0 emulators:exec --project demo-school-hub --only firestore --config firebase.emulator.json "node scripts/test-rules-individual.mjs"
+        env:
+          RULES_TEST_PORT: 8180
+      - name: Verify original and transition attendance across shared clients
+        run: npx --yes firebase-tools@15.36.0 emulators:exec --project demo-school-hub --only firestore --config firebase.emulator.json "node scripts/test-individual-shared.mjs"
+        env:
+          RULES_TEST_PORT: 8180
       - run: npm run build
       - uses: actions/upload-pages-artifact@v4
         with:

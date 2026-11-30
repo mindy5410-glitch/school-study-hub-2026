@@ -2,6 +2,7 @@
 /dist/
 /.firebase/
 /.sites-runtime/
+/.qa/
 /private-data/
 /work/
 .env*

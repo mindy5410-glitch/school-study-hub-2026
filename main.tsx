@@ -11,6 +11,7 @@ import './app/globals.css';
 import './app/accounts.css';
 import './app/status.css';
 import './app/krds.css';
+import './app/original-edit.css';
 
 function App(){
   const [project,setProject]=useState<ProjectConfig|null>(null),[firebase,setFirebase]=useState<SchoolFirebase|null>(null);
