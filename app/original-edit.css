@@ -2,30 +2,16 @@
 .original-record-edit{display:inline-flex;align-items:center;justify-content:center;gap:4px;min-height:40px;min-width:72px}
 .original-record-edit>svg{color:#256ef4;flex-shrink:0}
 .original-record-edit:focus-visible{outline:3px solid #256ef4;outline-offset:2px}
-.individual-plan{font-size:14px;color:#596575;line-height:1.7;margin:8px 0 14px}
-.individual-note{display:flex;flex-direction:column;gap:8px;margin:16px 0}
-.individual-note>span{font-size:16px;font-weight:600}
-.individual-note textarea{width:100%;resize:vertical;min-height:90px;border:1px solid #8996a7;border-radius:6px;padding:10px 12px;font:inherit;font-size:16px;line-height:1.6;color:#25354a}
-.individual-note textarea:disabled{background:#f1f3f5;color:#747c86}
 .service-navigation button>span{line-height:1.45;white-space:normal;word-break:keep-all}
-.original-toggle-table{min-width:1280px}
+.original-toggle-table{min-width:1120px}
 .original-toggle-table thead th:nth-child(3){width:150px;position:sticky;left:0;z-index:3;background:#eef2f6}
-.original-toggle-table thead th:nth-child(4){width:144px}
-.original-toggle-table thead th:nth-child(5){width:155px}
+.original-toggle-table thead th:nth-child(4){width:155px}
 .original-toggle-table .student-name{position:sticky;left:0;z-index:2;background:#fff;white-space:normal}
 .original-toggle-table .mini-status{font-size:14px}
-.original-row-actions{min-width:140px}
-.day-present-button{display:inline-flex;align-items:center;justify-content:center;gap:5px;min-height:36px;padding:6px 10px;border:1px solid #a7bbd8;border-radius:5px;background:#f2f6ff;color:#1453a5;font:inherit;font-size:14px;font-weight:600;white-space:nowrap}
+.day-present-button{display:flex;align-items:center;justify-content:center;gap:4px;width:max-content;max-width:100%;min-height:28px;margin-top:5px;padding:3px 6px;border:1px solid #a7bbd8;border-radius:4px;background:#f2f6ff;color:#1453a5;font:inherit;font-size:12px;line-height:1.45;font-weight:500;white-space:nowrap}
+.day-present-button>svg{flex-shrink:0}
 .day-present-button:hover:not(:disabled){border-color:#256ef4;background:#e5efff}
+.day-present-button:focus-visible{outline:3px solid #256ef4;outline-offset:2px}
 .day-present-button.complete{background:#edf5f0;border-color:#c8ddcf;color:#3d6650;opacity:1}
-.original-details-button{display:block;margin:4px auto 0;padding:4px 6px;min-height:28px;background:transparent;border:0;font:inherit;font-size:13px;color:#5c6e85;text-decoration:underline;text-underline-offset:3px}
 .original-mobile-origin{display:none}
-.original-details-row>td{padding:0!important;background:#f6f8fb}
-.inline-attendance-details{position:sticky;left:12px;width:560px;max-width:calc(100vw - 64px);margin:12px 0 12px 12px;padding:12px 16px;text-align:left}
-.inline-attendance-heading{display:flex;align-items:center;justify-content:space-between;gap:12px}
-.inline-attendance-heading strong{font-size:16px}
-.inline-note-periods{display:flex;flex-wrap:wrap;gap:6px;margin-top:12px}
-.inline-note-periods button{min-width:42px;min-height:40px;padding:5px 7px;border:1px solid #aab6c6;border-radius:4px;background:#fff;color:#3d4f67;font:inherit;font-size:14px}
-.inline-note-periods button.selected{background:#1558c0;color:#fff;border-color:#1558c0}
-.inline-note-actions{display:flex;justify-content:flex-end;flex-wrap:wrap;gap:8px}
-@media(max-width:767px){.service-navigation button,.service-navigation button:first-child{min-width:0;min-height:68px;padding-left:6px;padding-right:6px;gap:4px}.service-navigation button>svg{display:none}.service-navigation button>span{font-size:14px}.original-record-edit{min-height:44px}.original-toggle-table{min-width:1120px}.original-toggle-table thead th:nth-child(-n+2),.original-toggle-table .original-student-row>td:nth-child(-n+2){display:none}.original-toggle-table thead th:nth-child(3){width:130px}.original-mobile-origin{display:block;font-size:12px;font-weight:400;color:#667386;margin-top:4px}.inline-attendance-details{padding:8px;max-width:calc(100vw - 56px)}}
+@media(max-width:767px){.service-navigation button,.service-navigation button:first-child{min-width:0;min-height:68px;padding-left:6px;padding-right:6px;gap:4px}.service-navigation button>svg{display:none}.service-navigation button>span{font-size:14px}.original-record-edit{min-height:44px}.original-toggle-table{min-width:980px}.original-toggle-table thead th:nth-child(-n+2),.original-toggle-table .original-student-row>td:nth-child(-n+2){display:none}.original-toggle-table thead th:nth-child(3){width:150px}.original-mobile-origin{display:block;font-size:12px;font-weight:400;color:#667386;margin-top:4px}}
