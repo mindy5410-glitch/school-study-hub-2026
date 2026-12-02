@@ -23,7 +23,7 @@ let checks=0;
 const good=async(label,p)=>{await assertSucceeds(p);checks++;console.log('PASS '+label)};
 const bad=async(label,p)=>{await assertFails(p);checks++;console.log('PASS denied '+label)};
 const harnesses=[];
-async function harness({transitions=[],legacyConfig=false}={}){
+async function harness({transitions=[],legacyConfig=false,shortDays=[]}={}){
   const env=await initializeTestEnvironment({projectId:'demo-individual-rules-'+Date.now()+'-'+harnesses.length,firestore:{host:'127.0.0.1',port:Number(process.env.RULES_TEST_PORT??8281),rules}});
   const owner=env.authenticatedContext('owner-test',{email:'owner@example.test',email_verified:true,firebase:{sign_in_provider:'google.com'}}).firestore();
   const db=env.authenticatedContext(uid,{auth_time:100,firebase:{sign_in_provider:'password'}}).firestore();
@@ -33,6 +33,7 @@ async function harness({transitions=[],legacyConfig=false}={}){
     state.transitionParticipants=state.participants.filter(p=>transitions.includes(p.studentId)).map(p=>({studentId:p.studentId,date:p.date,startPeriod:p.startPeriod??1,endPeriod:(p.leavePeriod??(state.days.find(d=>d.date===p.date).periods+1))-1}));
     state.participants=state.participants.filter(p=>!transitions.includes(p.studentId));
   }
+  state.days=state.days.map(day=>shortDays.includes(day.date)?{...day,periods:4}:day);
   const read=async path=>(await getDoc(doc(owner,path))).data();
   const configAt=at=>{
     const config=cloud.buildCloudConfig(state,'owner-test',at);
@@ -110,8 +111,28 @@ async function harness({transitions=[],legacyConfig=false}={}){
       return event;
     },{head,history});
   }
+  async function schedule(assignmentId,toTeacher,swapId=''){
+    const previous=await read('school/schedule'),config=await read('school/config'),slot=config.slots[assignmentId];
+    return transact(({batch,revision,at})=>{
+      const assignments={...previous.assignments},counts={...previous.counts},fromTeacher=assignments[assignmentId];
+      assignments[assignmentId]=toTeacher;
+      if(swapId)assignments[swapId]=fromTeacher;else{counts[fromTeacher]--;counts[toTeacher]++}
+      batch.set(doc(db,'school/schedule'),{assignments,counts,revision,updatedAt:at,updatedBy:uid});
+      return {kind:'schedule',...slot,assignmentId,fromTeacher,toTeacher,swapId,reason:''};
+    });
+  }
+  async function coverage(date,period,toTeacher){
+    const previous=await read('school/extraSchedule'),assignmentId=`${date}-1-${period}`;
+    return transact(({batch,revision,at})=>{
+      const assignments={...(previous?.assignments??{})},counts={...(previous?.counts??Object.fromEntries(state.teachers.map(t=>[t.id,0])))},fromTeacher=assignments[assignmentId]??'';
+      if(fromTeacher)counts[fromTeacher]--;
+      if(toTeacher){assignments[assignmentId]=toTeacher;counts[toTeacher]++}else delete assignments[assignmentId];
+      batch.set(doc(db,'school/extraSchedule'),{assignments,counts,revision,updatedAt:at,updatedBy:uid,actorName});
+      return {kind:'coverage',date,room:1,period,assignmentId,fromTeacher,toTeacher,swapId:'',reason:''};
+    });
+  }
   async function seed(path,value){await env.withSecurityRulesDisabled(async context=>{await setDoc(doc(context.firestore(),path),value)})}
-  const h={env,owner,db,anonymous,state,read,bootstrap,configAt,attendance,roster,day,seed};harnesses.push(h);return h;
+  const h={env,owner,db,anonymous,state,read,bootstrap,configAt,attendance,roster,day,schedule,coverage,seed};harnesses.push(h);return h;
 }
 try{
   const h=await harness({transitions:transitionIds});
@@ -269,5 +290,46 @@ try{
   await good('old config permits known nonmember direct cell',old.attendance([unused[6]],{status:'absent'}));
   await good('old config retains ordinary A/B saves',old.attendance([planned[0]],{room:1,kind:'attendance'}));
   await good('old config permits whole-day attendance without transition metadata',old.day(unused[7]));
+  const shortDates=['2026-12-09','2026-12-16','2026-12-23'],short=await harness({shortDays:shortDates}),shortId=unused[15];
+  await good('bootstrap four-period days retains all89 core assignments',short.bootstrap());
+  const shortConfig=await short.read('school/config'),rawSchedule=await short.read('school/schedule');assert.equal(Object.keys(rawSchedule.assignments).length,89);assert.equal(Object.values(rawSchedule.counts).reduce((a,b)=>a+b,0),89);
+  const retired=Object.fromEntries(Object.entries(rawSchedule.assignments).filter(([id])=>shortConfig.slots[id].period>shortConfig.days[shortConfig.slots[id].date]));assert.equal(Object.keys(retired).length,4);
+  const canceledStamp=Timestamp.fromMillis(5),oldExtra={assignments:{'2026-12-23-1-5':'teacher05','2026-12-23-1-6':'teacher06'},counts:Object.fromEntries(short.state.teachers.map(t=>[t.id,['teacher05','teacher06'].includes(t.id)?1:0])),revision:0,updatedAt:canceledStamp,updatedBy:'owner-test',actorName:'관리자'};
+  await short.seed('school/extraSchedule',oldExtra);
+  const historical={studentId:shortId,date:shortDates[0],room:0,period:5,status:'absent',note:'synthetic canceled history',previousStatus:'present',previousNote:'',revision:0,updatedAt:canceledStamp,updatedBy:'owner-test',actorName:'관리자'};
+  const historicalMarker={date:shortDates[0],room:0,period:5,revision:0,count:1,firstStudentId:shortId,undoable:true,action:'save',updatedAt:canceledStamp,updatedBy:'owner-test',actorName:'관리자'};
+  await short.seed(`attendance/${shortDates[0]}|${shortId}|5`,historical);await short.seed(`attendancePeriods/${shortDates[0]}|0|5`,historicalMarker);
+  for(const date of shortDates){
+    await good('four-period whole-day attendance '+date,short.day(shortId,{date}));
+    const current=await short.read('school/live'),log=await short.read('history/'+current.lastLog);assert.equal(log.periods,4);assert.deepEqual(Object.keys(log.rooms).sort(),['1','2','3','4']);
+    await good('fourth-period direct attendance '+date,short.attendance([shortId],{date,period:4,status:'absent'}));
+    for(const period of [5,6]){
+      await bad('canceled individual attendance '+date+' period'+period,short.attendance([shortId],{date,period}));
+      await bad('canceled A/B batch attendance '+date+' period'+period,short.attendance([planned[0]],{date,room:1,period,kind:'attendance'}));
+    }
+    await bad('four-period whole-day metadata cannot claim six '+date,short.day(shortId,{date,mutateEvent:d=>{d.periods=6;d.rooms['5']=0;d.rooms['6']=0}}));
+  }
+  assert.deepEqual(await short.read(`attendance/${shortDates[0]}|${shortId}|5`),historical);assert.deepEqual(await short.read(`attendancePeriods/${shortDates[0]}|0|5`),historicalMarker);
+  await bad('four-period day cannot omit its head-proven fourth record',short.day(shortId,{date:shortDates[0],skipRecords:[4]}));
+  await bad('four-period day cannot omit its history-proven third record',short.day(shortId,{date:shortDates[0],skipRecords:[3]}));
+  await bad('four-period day cannot omit its fourth marker',short.day(shortId,{date:shortDates[0],skipMarkers:[4]}));
+  await good('four-period additional roster bound is accepted',short.roster(unused[16],{date:shortDates[1],endPeriod:4}));
+  await bad('four-period roster rejects canceled endPeriod5',short.roster(unused[17],{date:shortDates[1],endPeriod:5}));
+  await bad('four-period managed range rejects canceled endPeriod6',short.roster(unused[16],{date:shortDates[1],endPeriod:6,action:'update'}));
+  for(const period of [5,6])await bad('canceled extra duty remains frozen period'+period,short.coverage(shortDates[2],period,''));
+  await good('nearby operating additional duty may be filled',short.coverage(shortDates[2],4,'teacher07'));
+  await good('nearby operating additional duty may be changed',short.coverage(shortDates[2],4,'teacher08'));
+  await good('nearby operating additional duty may be cleared',short.coverage(shortDates[2],4,''));
+  assert.deepEqual((await short.read('school/extraSchedule')).assignments,oldExtra.assignments);
+  assert.deepEqual((await short.read('school/extraSchedule')).counts,oldExtra.counts);
+  const canceledId=Object.keys(retired)[0],canceledTeacher=rawSchedule.assignments[canceledId];
+  const activePartner=Object.keys(rawSchedule.assignments).find(id=>shortConfig.slots[id].date>'2026-12-01'&&shortConfig.slots[id].period<=shortConfig.days[shortConfig.slots[id].date]&&rawSchedule.assignments[id]!==canceledTeacher&&shortConfig.allowed[id][canceledTeacher]&&shortConfig.allowed[canceledId][rawSchedule.assignments[id]]);
+  assert.ok(activePartner);
+  await bad('canceled core slot cannot be the direct swap anchor',short.schedule(canceledId,rawSchedule.assignments[activePartner],activePartner));
+  await bad('active swap anchor cannot modify a canceled core counterpart',short.schedule(activePartner,canceledTeacher,canceledId));
+  const december2='2026-12-02-1-5',december2Teacher=rawSchedule.assignments[december2],nearby=Object.keys(rawSchedule.assignments).find(id=>shortConfig.slots[id].date>'2026-12-01'&&shortConfig.slots[id].period<=shortConfig.days[shortConfig.slots[id].date]&&rawSchedule.assignments[id]!==december2Teacher&&shortConfig.allowed[id][december2Teacher]&&shortConfig.allowed[december2][rawSchedule.assignments[id]]);
+  assert.ok(nearby);
+  await good('December2 fifth period remains operating for a normal core swap',short.schedule(december2,rawSchedule.assignments[nearby],nearby));
+  const afterCore=await short.read('school/schedule');assert.equal(Object.keys(afterCore.assignments).length,89);assert.equal(Object.values(afterCore.counts).reduce((a,b)=>a+b,0),89);for(const [id,teacher]of Object.entries(retired))assert.equal(afterCore.assignments[id],teacher);
   console.log(JSON.stringify({individualRulesChecks:checks,syntheticOnly:true,productionWrites:0}));
 }finally{for(const h of harnesses)await h.env.cleanup()}

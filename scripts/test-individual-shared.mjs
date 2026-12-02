@@ -40,6 +40,61 @@ async function post(client,body,expected=200){const s=await snapshot(client);con
 async function sync(r){const s=await r.json();await Promise.all(clients.map(c=>waitRevision(c,s.revision)));return s}
 const cell=(studentId,room,period,status,note='')=>({kind:'individual-attendance',date,studentId,room,period,status,note});
 async function ok(label,fn){await fn();checks++;console.log('PASS '+label)}
+async function verifyFourPeriodCalendar(){
+  const dates=['2026-12-09','2026-12-16','2026-12-23'],raw=makeFixture(domain),tripStudent=unused[0],pupil=unused[2],additional=unused[3];
+  raw.transitionStudentIds=[tripStudent];raw.transitionParticipants=[{studentId:tripStudent,date:dates[1],startPeriod:1,endPeriod:4}];
+  const shortEnv=await initializeTestEnvironment({projectId:'demo-four-period-sdk-'+Date.now(),firestore:{host:'127.0.0.1',port,rules}});
+  const shortOwner=shortEnv.authenticatedContext('owner-test',{email:'owner@example.test',email_verified:true,firebase:{sign_in_provider:'google.com'}}).firestore();
+  const shortShared=shortEnv.authenticatedContext('shared-test',passwordToken).firestore(),shortClients=[];
+  const readShort=async path=>(await getDoc(doc(shortOwner,path))).data();
+  const syncShort=async response=>{const s=await response.json();await Promise.all(shortClients.map(c=>waitRevision(c,s.revision)));return s};
+  let shortFirst,shortSecond,config,coreBefore,retired,extraBefore;
+  const canceledFact={studentId:pupil,date:dates[0],period:5,room:0,status:'absent',note:'synthetic canceled fact',previousStatus:'present',previousNote:'',revision:0,updatedAt:Timestamp.fromMillis(1),updatedBy:'owner-test',actorName:'관리자'};
+  const canceledMarker={date:dates[0],period:5,room:0,revision:0,count:1,firstStudentId:pupil,undoable:true,action:'save',updatedAt:Timestamp.fromMillis(1),updatedBy:'owner-test',actorName:'관리자'};
+  try{
+    await ok('four-period projection keeps89 raw core slots while hiding canceled core and extra slots',async()=>{
+      const at=serverTimestamp(),batch=writeBatch(shortOwner);config=cloud.buildCloudConfig(raw,'owner-test',at);for(const date of dates)config.days[date]=4;
+      batch.set(doc(shortOwner,'school/config'),config);batch.set(doc(shortOwner,'school/schedule'),cloud.cloudSchedule(raw,'owner-test',at));batch.set(doc(shortOwner,'school/live'),{revision:0,updatedAt:at,updatedBy:'owner-test',lastLog:''});batch.set(doc(shortOwner,'security/shared'),{enabled:true,validAfter:0,updatedAt:at,updatedBy:'owner-test'});await batch.commit();
+      extraBefore={assignments:{'2026-12-23-1-5':'teacher05','2026-12-23-1-6':'teacher06'},counts:Object.fromEntries(raw.teachers.map(t=>[t.id,['teacher05','teacher06'].includes(t.id)?1:0])),revision:0,updatedAt:Timestamp.fromMillis(1),updatedBy:'owner-test',actorName:'관리자'};
+      await shortEnv.withSecurityRulesDisabled(async context=>{const b=writeBatch(context.firestore());b.set(doc(context.firestore(),'school/extraSchedule'),extraBefore);b.set(doc(context.firestore(),`attendance/${dates[0]}|${pupil}|5`),canceledFact);b.set(doc(context.firestore(),`attendancePeriods/${dates[0]}|0|5`),canceledMarker);await b.commit()});
+      coreBefore=await readShort('school/schedule');retired=Object.fromEntries(Object.entries(coreBefore.assignments).filter(([id])=>config.slots[id].period>config.days[config.slots[id].date]));assert.equal(Object.keys(coreBefore.assignments).length,89);assert.equal(Object.keys(retired).length,4);
+      shortFirst=createSharedClient(shortOwner,{currentUser:ownerUser},ownerUser,'관리자',true,()=>{});shortSecond=createSharedClient(shortShared,{currentUser:sharedUser},sharedUser,'공용 접속',false,()=>{});shortClients.push(shortFirst,shortSecond);
+      for(const c of shortClients){const s=await snapshot(c);for(const date of dates){assert.equal(s.state.days.find(d=>d.date===date).periods,4);assert.ok(!s.state.assignments.some(a=>a.date===date&&a.period>4))}assert.ok(s.state.assignments.some(a=>a.date==='2026-12-02'&&a.period===5));assert.equal(s.state.assignments.length,85)}
+    });
+    await ok('four-period actual SDK day requests save exactly1-4 on all three dates',async()=>{
+      await syncShort(await post(shortSecond,{kind:'roster',action:'add',date:dates[2],room:1,studentId:additional,startPeriod:1,endPeriod:4}));
+      for(const [date,studentId,room]of [[dates[0],pupil,0],[dates[1],tripStudent,0],[dates[2],additional,1]]){
+        const s=await syncShort(await post(shortFirst,{kind:'day-attendance',date,studentId})),head=await readShort('school/live'),log=await readShort('history/'+head.lastLog);assert.equal(log.periods,4);assert.deepEqual(Object.keys(log.rooms).sort(),['1','2','3','4']);
+        for(let period=1;period<=4;period++){const record=await readShort(`attendance/${date}|${studentId}|${period}`),marker=await readShort(`attendancePeriods/${date}|${room}|${period}`);assert.equal(record.status,'present');assert.equal(record.revision,s.revision);assert.equal(marker.revision,s.revision);assert.equal(marker.count,1)}
+        for(const c of shortClients)for(let period=1;period<=4;period++)assert.equal(domain.getRecord(c.snapshot().state,studentId,date,period).status,'present');
+      }
+      assert.deepEqual(await readShort(`attendance/${dates[0]}|${pupil}|5`),canceledFact);assert.deepEqual(await readShort(`attendancePeriods/${dates[0]}|0|5`),canceledMarker);
+    });
+    await ok('four-period SDK rejects canceled attendance, range and coverage edits',async()=>{
+      for(const date of dates)for(const period of [5,6])await post(shortSecond,{kind:'individual-attendance',date,studentId:pupil,room:0,period,status:'absent',note:''},400);
+      await post(shortFirst,{kind:'roster',action:'add',date:dates[0],room:1,studentId:unused[5],startPeriod:1,endPeriod:5},400);
+      for(const period of [5,6])await post(shortFirst,{kind:'coverage',date:dates[2],room:1,period,teacherId:''},400);
+    });
+    await ok('nearby active core swap and single edit preserve all retired slots and raw counts',async()=>{
+      let s=await snapshot(shortFirst);const anchor=s.state.assignments.find(a=>a.id==='2026-12-02-1-5');assert.ok(anchor);
+      const counterpart=s.state.assignments.find(a=>a.date>'2026-12-01'&&!a.extra&&a.teacherId!==anchor.teacherId&&config.allowed[a.id][anchor.teacherId]&&config.allowed[anchor.id][a.teacherId]);assert.ok(counterpart);
+      await syncShort(await post(shortFirst,{kind:'schedule',assignmentId:anchor.id,teacherId:counterpart.teacherId,swapId:counterpart.id}));
+      s=await snapshot(shortSecond);let transfer;
+      for(const a of s.state.assignments.filter(a=>!a.extra)){for(const t of s.state.teachers){if(t.id===a.teacherId)continue;try{const proposed=domain.changedSchedule(s.state,a.id,t.id);if(!domain.scheduleErrors(s.state,proposed,{requireCoverage:false}).length){transfer={assignmentId:a.id,teacherId:t.id};break}}catch{}}if(transfer)break}
+      assert.ok(transfer);await syncShort(await post(shortSecond,{kind:'schedule',...transfer}));
+      const after=await readShort('school/schedule');assert.equal(Object.keys(after.assignments).length,89);assert.equal(Object.values(after.counts).reduce((a,b)=>a+b,0),89);for(const [id,teacher]of Object.entries(retired))assert.equal(after.assignments[id],teacher);
+      const canceledId=Object.keys(retired)[0];await post(shortFirst,{kind:'schedule',assignmentId:canceledId,teacherId:'teacher13'},404);
+      await post(shortFirst,{kind:'schedule',assignmentId:anchor.id,teacherId:retired[canceledId],swapId:canceledId},400);
+    });
+    await ok('active coverage rewrites retain both canceled extra assignments and their count contributions',async()=>{
+      await syncShort(await post(shortSecond,{kind:'coverage',date:dates[2],room:1,period:4,teacherId:'teacher07'}));
+      await syncShort(await post(shortFirst,{kind:'coverage',date:dates[2],room:1,period:4,teacherId:'teacher08'}));
+      await syncShort(await post(shortSecond,{kind:'coverage',date:dates[2],room:1,period:4,teacherId:''}));
+      const after=await readShort('school/extraSchedule');assert.deepEqual(after.assignments,extraBefore.assignments);assert.deepEqual(after.counts,extraBefore.counts);
+      for(const c of shortClients)assert.ok(!c.snapshot().state.assignments.some(a=>a.date===dates[2]&&a.period>4));
+    });
+  }finally{for(const c of shortClients)c.dispose();await shortEnv.cleanup()}
+}
 try{
   await ok('bootstrap synthetic transition master and two real clients',async()=>{
     const at=serverTimestamp(),batch=writeBatch(owner);
@@ -142,5 +197,6 @@ try{
     for(const day of ['2026-12-11','2026-12-25'])await post(first,{kind:'day-attendance',date:day,studentId:unused[0]},400);
     await post(first,{kind:'day-attendance',date,studentId:'missing'},400);
   });
+  await verifyFourPeriodCalendar();
   console.log(JSON.stringify({individualSdkGroups:checks,passed:true,fixture:'fully synthetic',productionWrites:0}));
 }finally{for(const client of clients)client.dispose();await env.cleanup()}

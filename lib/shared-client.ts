@@ -3,7 +3,7 @@ import type {Auth,User} from 'firebase/auth';
 import type {AttendanceChange,AttendanceRoom,DayAttendanceChange,Room,RosterDateEntry,Snapshot} from './types';
 import {periodKey,recordKey,roomLabel,schoolDate} from './domain';
 import {applyMutation,MutationError} from './mutations';
-import {attendanceUndoFromCloud,buildCloudConfig,cloudExtraSchedule,cloudSchedule,cloudRoster,rosterParticipants,decodeInitialData,stateWithSchedule,type CloudConfig,type CloudSchedule,type CloudExtraSchedule,type CloudPeriod,type CloudHead,type CloudAttendance,type CloudHistory,type CloudRoster} from './cloud-model';
+import {attendanceUndoFromCloud,buildCloudConfig,cloudExtraSchedule,cloudSchedule,cloudRoster,rosterParticipants,decodeInitialData,projectSchedule,stateWithSchedule,type CloudConfig,type CloudSchedule,type CloudExtraSchedule,type CloudPeriod,type CloudHead,type CloudAttendance,type CloudHistory,type CloudRoster} from './cloud-model';
 import {friendlyCloudError} from './firebase-runtime';
 
 type SyncStatus='loading'|'ready'|'empty'|'error';
@@ -26,14 +26,16 @@ export function createSharedClient(db:Firestore,auth:Auth,user:User,actorName:st
     try{
       const state=stateWithSchedule(config,schedule,extra);
       state.additionalParticipants=rosterParticipants([...rosters.values()]);
-      for(const [id,r] of records)if(r.status!=='unrecorded')state.attendance[id]={studentId:r.studentId,date:r.date,room:r.room,period:r.period,status:r.status,note:r.note,updatedAt:r.updatedAt.toDate().toISOString(),updatedBy:r.actorName};
+      const activePeriod=({date,period}:{date:string;period:number})=>period<=(config?.days[date]??0);
+      const activeRecords=[...records].filter(([,r])=>activePeriod(r));
+      for(const [id,r] of activeRecords)if(r.status!=='unrecorded')state.attendance[id]={studentId:r.studentId,date:r.date,room:r.room,period:r.period,status:r.status,note:r.note,updatedAt:r.updatedAt.toDate().toISOString(),updatedBy:r.actorName};
       cached={state,revision:head.revision,updatedAt:head.updatedAt.toDate().toISOString(),
-        attendanceUndo:attendanceUndoFromCloud([...records.values()],[...periods.values()]),
-        attendanceLocks:Object.fromEntries([...records.values()].filter(r=>r.room===1||r.room===2).map(r=>[`${r.date}|${r.studentId}`,r.room as Room])),
-        attendanceRecordRooms:Object.fromEntries([...records.entries()].filter(([,r])=>r.room===1||r.room===2).map(([id,r])=>[id,r.room as Room])),
+        attendanceUndo:attendanceUndoFromCloud(activeRecords.map(([,r])=>r),[...periods.values()].filter(activePeriod)),
+        attendanceLocks:Object.fromEntries(activeRecords.map(([,r])=>r).filter(r=>r.room===1||r.room===2).map(r=>[`${r.date}|${r.studentId}`,r.room as Room])),
+        attendanceRecordRooms:Object.fromEntries(activeRecords.filter(([,r])=>r.room===1||r.room===2).map(([id,r])=>[id,r.room as Room])),
         history:[...history.entries()].map(([id,h])=>{
           const context=`${schoolDate(h.date)} ${roomLabel(h.room)} ${h.period}교시`;
-          const summary=h.kind==='transition-plan'?'전환3반 소속 분리':h.kind==='service-plan'?'교내봉사 안내 명단 갱신':h.kind==='coverage'&&h.reason?h.reason:h.kind==='schedule'||h.kind==='coverage'?`${context} ${h.fromTeacher||'미배정'} → ${h.toTeacher||'미배정'}${h.swapId?' (맞교환)':''}`
+          const summary=h.kind==='transition-plan'?'전환3반 소속 분리':h.kind==='service-plan'?'교내봉사 안내 명단 갱신':h.kind==='calendar-plan'?(h.reason??'운영 교시 조정'):h.kind==='coverage'&&h.reason?h.reason:h.kind==='schedule'||h.kind==='coverage'?`${context} ${h.fromTeacher||'미배정'} → ${h.toTeacher||'미배정'}${h.swapId?' (맞교환)':''}`
             :h.kind==='day-attendance'?`${schoolDate(h.date)} ${state.students.find(s=>s.id===h.studentId)?.name??''} 하루 전체 출석`
             :h.kind==='individual-attendance'?`${schoolDate(h.date)} ${state.students.find(s=>s.id===h.studentId)?.name??''} ${h.period}교시 ${h.action==='reset'?'기록 초기화':'출석 기록 수정'}`
             :h.kind==='roster-batch'?`${state.students.find(s=>s.id===h.studentId)?.name??h.studentId} · ${Object.keys(h.entries??{}).sort().map(d=>schoolDate(d)).join(', ')} ${h.action==='add'?'학생 추가':'추가 취소'}`
@@ -83,7 +85,7 @@ export function createSharedClient(db:Firestore,auth:Auth,user:User,actorName:st
         if(body.baseRevision!==currentHead.revision)throw new MutationError(409,'다른 변경이 먼저 저장되었습니다. 최신 내용을 불러온 뒤 다시 확인해 주세요.');
         const [configSnapshot,scheduleSnapshot,extraSnapshot]=await Promise.all([tx.get(configRef),tx.get(scheduleRef),tx.get(extraRef)]);
         if(!configSnapshot.exists()||!scheduleSnapshot.exists())throw new MutationError(503,'운영 자료를 확인해 주세요.');
-        const serverState=stateWithSchedule(configSnapshot.data() as CloudConfig,scheduleSnapshot.data() as CloudSchedule,extraSnapshot.exists()?extraSnapshot.data() as CloudExtraSchedule:null);
+        const {state:serverState,inactiveAssignments}=projectSchedule(configSnapshot.data() as CloudConfig,scheduleSnapshot.data() as CloudSchedule,extraSnapshot.exists()?extraSnapshot.data() as CloudExtraSchedule:null);
         const rosterDates=body.kind==='roster-batch'?batchEntries.map(e=>e.date):attendanceOperation||body.kind==='roster'||body.kind==='roster-manage'?[String(body.date)]:[];
         const rosterRefs=rosterDates.map(date=>doc(db,'dailyRosters',date));
         const rosterSnapshots=await Promise.all(rosterRefs.map(ref=>tx.get(ref)));
@@ -114,11 +116,13 @@ export function createSharedClient(db:Firestore,auth:Auth,user:User,actorName:st
         const nextRevision=currentHead.revision+1;const timestamp=serverTimestamp();
         if(result.kind==='schedule'){
           const source=serverState.assignments.find(a=>a.id===body.assignmentId)!;
-          tx.set(scheduleRef,cloudSchedule(result.state,user.uid,timestamp,nextRevision));
+          const stored={...result.state,assignments:[...result.state.assignments,...inactiveAssignments]};
+          tx.set(scheduleRef,cloudSchedule(stored,user.uid,timestamp,nextRevision));
           tx.set(logRef,{revision:nextRevision,kind:'schedule',date:source.date,room:source.room,period:source.period,assignmentId:source.id,fromTeacher:source.teacherId,toTeacher:String(body.teacherId),swapId:typeof body.swapId==='string'?body.swapId:'',reason:typeof body.reason==='string'?body.reason.trim().slice(0,300):'',actorUid:user.uid,actorName,createdAt:timestamp});
         }else if(result.kind==='coverage'){
           const d=result.details as {date:string;room:Room;period:number;assignmentId:string;fromTeacher:string;teacherId:string};
-          tx.set(extraRef,cloudExtraSchedule(result.state,user.uid,actorName,timestamp,nextRevision));
+          const stored={...result.state,assignments:[...result.state.assignments,...inactiveAssignments]};
+          tx.set(extraRef,cloudExtraSchedule(stored,user.uid,actorName,timestamp,nextRevision));
           tx.set(logRef,{revision:nextRevision,kind:'coverage',date:d.date,room:d.room,period:d.period,assignmentId:d.assignmentId,fromTeacher:d.fromTeacher,toTeacher:d.teacherId,swapId:'',reason:'',actorUid:user.uid,actorName,createdAt:timestamp});
         }else if(result.kind==='roster-batch'){
           const studentId=String(body.studentId),action=body.action as 'add'|'remove',anchor=batchEntries[0];

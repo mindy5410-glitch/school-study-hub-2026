@@ -26,7 +26,7 @@ service cloud.firestore {
     //   Every modern record matches this marker. Its first record is checked;
     //   count is bounded metadata, not proof that every record was committed.
     //   Clients expose undo only with complete matching raw-record metadata.
-    // history kind day-attendance marks one pupil present in all6/7 periods,
+    // history kind day-attendance marks one pupil present in all4/6/7 periods,
     //   preserves each note, and records an exact period->room map. History
     //   proves periods1-3; the mandatory head update proves periods4-7. Each
     //   written fact and marker proves its counterpart, within rule call caps.
@@ -174,15 +174,18 @@ service cloud.firestore {
       let slot=config().slots.get(id,{});
       let extraParallel=slot.date+'-'+string(3-slot.room)+'-'+string(slot.period);
       return text(id,1,40) && text(teacher,1,80)
+        && validPeriod(slot.date,slot.room,slot.period)
         && config().allowed.get(id,{}).get(teacher,false) == true
         && (parallel == '' || assignments.get(parallel,'') != teacher)
         && extras().assignments.get(extraParallel,'') != teacher;
     }
     function combinedCount(teacher,counts,extraCounts) {
+      let count=counts[teacher];
       let extra=extraCounts.get(teacher,0);
-      return counts[teacher] is int && extra is int && counts[teacher] >= 0 && extra >= 0
-        && counts[teacher]+extra >= config().limits[teacher].min
-        && counts[teacher]+extra <= config().limits[teacher].max;
+      let limit=config().limits[teacher];
+      let total=count+extra;
+      return count is int && extra is int && count >= 0 && extra >= 0
+        && total >= limit.min && total <= limit.max;
     }
     function boundedCount(teacher,counts) {
       return combinedCount(teacher,counts,extras().counts);
@@ -474,11 +477,13 @@ service cloud.firestore {
     }
     function dayRoom(room) { return room is int && room in [0,1,2]; }
     function validDayRooms(d) {
-      let keys=d.periods == 7 ? ['1','2','3','4','5','6','7'] : ['1','2','3','4','5','6'];
+      let keys=d.periods == 4 ? ['1','2','3','4']
+        : (d.periods == 7 ? ['1','2','3','4','5','6','7'] : ['1','2','3','4','5','6']);
       return fields(d.rooms,keys)
         && dayRoom(d.rooms['1']) && dayRoom(d.rooms['2']) && dayRoom(d.rooms['3'])
-        && dayRoom(d.rooms['4']) && dayRoom(d.rooms['5']) && dayRoom(d.rooms['6'])
-        && (d.periods == 6 || dayRoom(d.rooms['7']));
+        && dayRoom(d.rooms['4'])
+        && (d.periods == 4 || (dayRoom(d.rooms['5']) && dayRoom(d.rooms['6'])))
+        && (d.periods != 7 || dayRoom(d.rooms['7']));
     }
     function dayRecordMatches(log,period) {
       let id=log.date+'|'+log.studentId+'|'+string(period);
@@ -489,14 +494,15 @@ service cloud.firestore {
         && record.updatedAt == log.createdAt && record.updatedBy == log.actorUid;
     }
     function dayHeadRecords(log) {
-      return dayRecordMatches(log,4) && dayRecordMatches(log,5) && dayRecordMatches(log,6)
-        && (log.periods != 7 || dayRecordMatches(log,7));
+      return dayRecordMatches(log,4)
+        && (log.periods == 4 || (dayRecordMatches(log,5) && dayRecordMatches(log,6)
+          && (log.periods != 7 || dayRecordMatches(log,7))));
     }
     function validDayAttendanceLog(d) {
       return fields(d,['revision','kind','date','studentId','room','period','periods','rooms','firstStudentId','action','actorUid','actorName','createdAt'])
         && d.kind == 'day-attendance' && validLogStamp(d) && knownStudent(d.studentId)
         && d.period == 1 && validAttendancePeriod(d.date,d.room,d.period)
-        && d.periods is int && d.periods in [6,7] && d.periods == config().days.get(d.date,0)
+        && d.periods is int && d.periods in [4,6,7] && d.periods == config().days.get(d.date,0)
         && d.firstStudentId == d.studentId && d.action == 'save' && validDayRooms(d) && d.room == d.rooms['1']
         && dayRecordMatches(d,1) && dayRecordMatches(d,2) && dayRecordMatches(d,3);
     }

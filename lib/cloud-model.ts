@@ -1,5 +1,5 @@
 import type {Timestamp} from 'firebase/firestore';
-import type {AdditionalParticipant,AttendanceRecord,AttendanceRoom,AttendanceStatus,Room,SchoolState} from './types';
+import type {AdditionalParticipant,Assignment,AttendanceRecord,AttendanceRoom,AttendanceStatus,Room,SchoolState} from './types';
 import {periodKey,scheduleErrors,teacherLoad} from './domain';
 import type {AttendanceUndo} from './types';
 import {INITIAL_DATA_DIGEST} from './initial-data-digest';
@@ -18,7 +18,7 @@ export interface CloudHead {revision:number;updatedAt:Timestamp;updatedBy:string
 export interface CloudAttendance extends Omit<AttendanceRecord,'updatedAt'|'updatedBy'|'status'> {status:AttendanceStatus|'unrecorded';room:AttendanceRoom;updatedAt:Timestamp;updatedBy:string;actorName:string;revision:number;previousStatus?:AttendanceStatus|'unrecorded';previousNote?:string}
 export interface CloudPeriod {date:string;room:AttendanceRoom;period:number;revision:number;count:number;firstStudentId:string;undoable:boolean;action:'save'|'reset'|'undo';updatedAt:Timestamp;updatedBy:string;actorName:string}
 export interface CloudExtraSchedule<TTime=Timestamp> {assignments:Record<string,string>;counts:Record<string,number>;revision:number;updatedAt:TTime;updatedBy:string;actorName:string}
-export interface CloudHistory {revision:number;kind:'schedule'|'coverage'|'attendance'|'individual-attendance'|'day-attendance'|'roster'|'roster-batch'|'service-plan'|'transition-plan';date:string;room:AttendanceRoom;period:number;actorUid:string;actorName:string;createdAt:Timestamp;assignmentId?:string;fromTeacher?:string;toTeacher?:string;swapId?:string;reason?:string;firstStudentId?:string;studentId?:string;action?:'add'|'remove'|'update'|'cancel'|'save'|'reset'|'undo';endPeriod?:number;entries?:Record<string,string>;periods?:number;rooms?:Record<string,AttendanceRoom>}
+export interface CloudHistory {revision:number;kind:'schedule'|'coverage'|'attendance'|'individual-attendance'|'day-attendance'|'roster'|'roster-batch'|'service-plan'|'transition-plan'|'calendar-plan';date:string;room:AttendanceRoom;period:number;actorUid:string;actorName:string;createdAt:Timestamp;assignmentId?:string;fromTeacher?:string;toTeacher?:string;swapId?:string;reason?:string;firstStudentId?:string;studentId?:string;action?:'add'|'remove'|'update'|'cancel'|'save'|'reset'|'undo';endPeriod?:number;entries?:Record<string,string>;periods?:number;rooms?:Record<string,AttendanceRoom>}
 export interface CloudRoster<TTime=Timestamp> {date:string;students:Record<string,{room:Room;startPeriod:number;endPeriod:number;addedRevision:number}>;revision:number;updatedAt:TTime;updatedBy:string;actorName:string;lastStudentId:string;lastAction:'add'|'remove'|'update'|'cancel'}
 export function rosterParticipants(rosters:CloudRoster[]):AdditionalParticipant[]{
   return rosters.flatMap(r=>Object.entries(r.students).map(([studentId,p])=>({studentId,date:r.date,room:p.room,startPeriod:p.startPeriod,endPeriod:p.endPeriod,addedRevision:p.addedRevision})));
@@ -70,12 +70,31 @@ export function attendanceUndoFromCloud(records:CloudAttendance[],periods:CloudP
   return result;
 }
 export function stateWithSchedule(config:CloudConfig,schedule:CloudSchedule,extra?:CloudExtraSchedule|null):SchoolState{
+  return projectSchedule(config,schedule,extra).state;
+}
+
+export function projectSchedule(config:CloudConfig,schedule:CloudSchedule,extra?:CloudExtraSchedule|null):{state:SchoolState;inactiveAssignments:Assignment[]}{
   const state=JSON.parse(config.master) as SchoolState;
+  state.days=state.days.map(day=>({...day,periods:config.days[day.date]??day.periods}));
   state.assignments=state.assignments.map(a=>{const teacherId=schedule.assignments[a.id];if(!teacherId)throw new Error('임장 자료를 다시 확인해 주세요.');return {...a,teacherId};});
   for(const [id,teacherId]of Object.entries(extra?.assignments??{})){
     const match=/^(\d{4}-\d{2}-\d{2})-([12])-([1-7])$/.exec(id);
     if(!match||state.assignments.some(a=>a.id===id))throw new Error('추가 임장 자료를 확인해 주세요.');
     state.assignments.push({id,date:match[1],room:Number(match[2])as Room,period:Number(match[3]),teacherId,extra:true});
   }
-  state.attendance={};state.additionalParticipants=[];return state;
+  const inactiveAssignments:Assignment[]=[];
+  state.assignments=state.assignments.filter(assignment=>{
+    if(assignment.period<=(config.days[assignment.date]??0))return true;
+    inactiveAssignments.push(assignment);
+    return false;
+  });
+  // Stored counts still include canceled assignments. Subtract the same count
+  // from the displayed limits so edits enforce the equivalent operating limit.
+  state.teachers=state.teachers.map(teacher=>{
+    const canceled=inactiveAssignments.filter(a=>a.teacherId===teacher.id).length;
+    if(!canceled)return teacher;
+    return {...teacher,minDuties:Math.max(0,teacher.minDuties-canceled),maxDuties:teacher.maxDuties===null?null:teacher.maxDuties-canceled,preferredDuties:Math.max(0,teacher.preferredDuties-canceled)};
+  });
+  state.attendance={};state.additionalParticipants=[];
+  return {state,inactiveAssignments};
 }
